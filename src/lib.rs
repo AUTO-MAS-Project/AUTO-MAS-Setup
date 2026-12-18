@@ -7,4 +7,4 @@ pub mod windows_ops;
 #[cfg(windows)]
 pub mod webview_ui;
 
-pub const LICENSE_TEXT: &str = include_str!("../../LICENSE");
+pub const LICENSE_TEXT: &str = include_str!("../LICENSE");

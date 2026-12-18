@@ -1,0 +1,74 @@
+name: Build AUTO-MAS Windows installer
+description: Build the Setup toolkit and package a staged AUTO-MAS Windows application.
+
+inputs:
+  version-tag:
+    description: AUTO-MAS payload version, for example v5.10.0-beta.1.
+    required: true
+  source-dir:
+    description: Directory containing the staged Windows application.
+    default: frontend/dist/win-unpacked
+  output-path:
+    description: Path to the generated single-file installer.
+    default: AUTO-MAS-Setup.exe
+  install-mode:
+    description: Payload mode (full or incremental).
+    default: full
+  zstd-level:
+    description: Zstd compression level (1–22).
+    default: '15'
+
+outputs:
+  packer:
+    description: Absolute path to mas-pack.exe.
+    value: ${{ steps.package.outputs.packer }}
+  stub:
+    description: Absolute path to the installer stub.
+    value: ${{ steps.package.outputs.stub }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check Rust dependencies
+      id: lock
+      shell: pwsh
+      run: |
+        $lock = Join-Path $env:GITHUB_ACTION_PATH 'Cargo.lock'
+        "sha=$((Get-FileHash -LiteralPath $lock).Hash)" >> $env:GITHUB_OUTPUT
+
+    - name: Cache Rust dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+        key: ${{ runner.os }}-${{ runner.arch }}-mas-setup-${{ steps.lock.outputs.sha }}
+
+    - name: Test, build and package
+      id: package
+      shell: pwsh
+      env:
+        VERSION_TAG: ${{ inputs.version-tag }}
+        SOURCE_DIR: ${{ inputs.source-dir }}
+        OUTPUT_PATH: ${{ inputs.output-path }}
+        INSTALL_MODE: ${{ inputs.install-mode }}
+        ZSTD_LEVEL: ${{ inputs.zstd-level }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $manifest = Join-Path $env:GITHUB_ACTION_PATH 'Cargo.toml'
+        $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_ACTION_PATH 'target'
+        cargo test --locked --manifest-path $manifest
+        if ($LASTEXITCODE -ne 0) { throw 'Setup tests failed' }
+        cargo build --locked --release --manifest-path $manifest
+        if ($LASTEXITCODE -ne 0) { throw 'Setup build failed' }
+        $packer = Join-Path $env:CARGO_TARGET_DIR 'release/mas-pack.exe'
+        $stub = Join-Path $env:CARGO_TARGET_DIR 'release/auto-mas-setup.exe'
+        & $packer --stub $stub --source $env:SOURCE_DIR --output $env:OUTPUT_PATH `
+          --version $env:VERSION_TAG --mode $env:INSTALL_MODE --zstd-level $env:ZSTD_LEVEL
+        if ($LASTEXITCODE -ne 0) { throw 'Setup packaging failed' }
+        if (-not (Test-Path -LiteralPath $env:OUTPUT_PATH -PathType Leaf)) {
+          throw "Setup output is missing: $env:OUTPUT_PATH"
+        }
+        "packer=$packer" >> $env:GITHUB_OUTPUT
+        "stub=$stub" >> $env:GITHUB_OUTPUT

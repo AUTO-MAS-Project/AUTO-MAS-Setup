@@ -1,15 +1,12 @@
 fn main() {
-    println!("cargo:rerun-if-changed=../res/icons/AUTO-MAS.ico");
-    println!("cargo:rerun-if-changed=../LICENSE");
+    println!("cargo:rerun-if-changed=res/icons/AUTO-MAS.ico");
+    println!("cargo:rerun-if-changed=LICENSE");
     println!("cargo:rerun-if-changed=ui");
 
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();
-        let icon_path = std::path::Path::new("../res/icons/AUTO-MAS.ico");
-        if icon_path.exists() {
-            res.set_icon(icon_path.to_str().unwrap_or("../res/icons/AUTO-MAS.ico"));
-        }
+        res.set_icon("res/icons/AUTO-MAS.ico");
         res.set("ProductName", "AUTO-MAS Setup");
         res.set("FileDescription", "AUTO-MAS Installer");
         res.set("CompanyName", "AUTO-MAS Team");
