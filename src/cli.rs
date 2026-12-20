@@ -134,6 +134,14 @@ impl CliOptions {
         opts
     }
 
+    /// 普通无人值守安装保持静默，升级交接需要新前端接管操作记录。
+    pub fn launch_by_default(&self) -> bool {
+        !self.uninstall
+            && !self.no_launch
+            && !self.skip_default_launch
+            && (!self.very_silent || self.operation_id.is_some())
+    }
+
     /// Re-serialize options as Windows command-line arguments when self-elevating.
     pub fn to_windows_cmdline(&self, override_dir: Option<&PathBuf>) -> String {
         let mut parts = Vec::<String>::new();
@@ -245,6 +253,18 @@ mod tests {
         assert_eq!(opts.dir, Some(PathBuf::from(r"C:\Program Files\AUTO-MAS")));
         assert!(!opts.uninstall);
         assert!(!opts.incremental_override);
+    }
+
+    #[test]
+    fn silent_upgrade_respects_explicit_launch_opt_outs() {
+        let id = "/OPERATION_ID=01K9T1S000B2C3D4E5F6G7H8J9";
+        for mode in ["/SILENT", "/VERYSILENT"] {
+            assert!(CliOptions::parse([mode, id]).launch_by_default());
+            for flag in ["/NO_LAUNCH", "/HANDOFF_SKIP_LAUNCH_DEFAULT", "/UNINSTALL"] {
+                assert!(!CliOptions::parse([mode, id, flag]).launch_by_default());
+            }
+        }
+        assert!(!CliOptions::parse(["/VERYSILENT"]).launch_by_default());
     }
 
     #[test]

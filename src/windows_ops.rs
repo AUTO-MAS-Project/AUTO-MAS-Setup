@@ -1,3 +1,4 @@
+use crate::cli::CliOptions;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1253,34 +1254,62 @@ const INSTALLED_AND_REQUESTED_LAUNCH: u8 = 10;
 fn finish_install_with(
     launch_path: Option<&Path>,
     defer_launch: bool,
-    launch: impl FnOnce(&Path),
+    launch: impl FnOnce(&Path) -> u8,
 ) -> u8 {
     match (launch_path, defer_launch) {
         (Some(_), true) => INSTALLED_AND_REQUESTED_LAUNCH,
-        (Some(path), false) => {
-            launch(path);
-            0
-        }
+        (Some(path), false) => launch(path),
         (None, _) => 0,
     }
 }
 
-pub fn finish_install(launch_path: Option<&Path>, defer_launch: bool) -> u8 {
-    finish_install_with(launch_path, defer_launch, |path| {
-        let _ = launch_installed_app(path);
+const LAUNCH_FAILED: u8 = 6;
+
+fn launch_after_install(path: &Path, cli: &CliOptions) -> u8 {
+    let Err(reason) = launch_installed_app(path) else {
+        return 0;
+    };
+    let mut message = format!("安装已完成，请手动启动 AUTO-MAS。\n{reason}");
+    if let (Some(root), Some(id)) = (
+        path.parent(),
+        cli.operation_id
+            .as_deref()
+            .filter(|id| crate::handoff::valid_id(id)),
+    ) {
+        let record = serde_json::json!({
+            "operationId": id, "stage": "launch", "success": false, "reason": reason
+        });
+        let result = root.join(format!(".auto-mas-install-{id}.json"));
+        if let Err(err) = fs::write(result, record.to_string()) {
+            message.push_str(&format!("\n无法保存启动失败记录：{err}"));
+        }
+    }
+    if !cli.very_silent {
+        show_message_box("AUTO-MAS Setup", &message, true);
+    }
+    LAUNCH_FAILED
+}
+
+pub fn finish_install(launch_path: Option<&Path>, cli: &CliOptions) -> u8 {
+    finish_install_with(launch_path, cli.defer_launch_to_parent, |path| {
+        launch_after_install(path, cli)
     })
 }
 
-pub fn finish_elevated_install(child_code: u32, launch_path: Option<&Path>) -> u32 {
+pub fn finish_elevated_install(
+    child_code: u32,
+    launch_path: Option<&Path>,
+    cli: &CliOptions,
+) -> u32 {
     finish_elevated_install_with(child_code, launch_path, |path| {
-        let _ = launch_installed_app(path);
+        launch_after_install(path, cli)
     })
 }
 
 fn finish_elevated_install_with(
     child_code: u32,
     launch_path: Option<&Path>,
-    launch: impl FnOnce(&Path),
+    launch: impl FnOnce(&Path) -> u8,
 ) -> u32 {
     if child_code == u32::from(INSTALLED_AND_REQUESTED_LAUNCH) {
         u32::from(finish_install_with(launch_path, false, launch))
@@ -1293,6 +1322,28 @@ fn finish_elevated_install_with(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn missing_executable_leaves_launch_failure_for_handoff() {
+        let id = "01K9T1S000B2C3D4E5F6G7H8J9";
+        let root = std::env::temp_dir().join(format!("mas-launch-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let exe = root.join("AUTO-MAS.exe");
+        let cli = CliOptions::parse(["/VERYSILENT", &format!("/OPERATION_ID={id}")]);
+        let result = root.join(format!(".auto-mas-install-{id}.json"));
+        assert_eq!(finish_install(Some(&exe), &cli), 6);
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&result).unwrap()).unwrap();
+        assert_eq!(record["operationId"], id);
+        assert_eq!(record["stage"], "launch");
+        assert_eq!(record["success"], false);
+        fs::remove_file(&result).unwrap();
+        let code = finish_elevated_install(10, Some(&exe), &cli);
+        assert_eq!(code, 6);
+        fs::remove_file(result).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn only_deferred_success_launches_in_original_process() {
         let exe = Path::new("AUTO-MAS.exe");
@@ -1300,6 +1351,7 @@ mod tests {
         let mut launched = None;
         let code = finish_elevated_install_with(u32::from(request), Some(exe), |path| {
             launched = Some(path.to_path_buf());
+            0
         });
         assert_eq!(code, 0);
         assert_eq!(launched.as_deref(), Some(exe));
