@@ -127,30 +127,16 @@ pub fn check_release(
         }
     }
     let hashes = manifest["sha256"].as_object().ok_or("发行清单缺少摘要")?;
-    let mut files = vec![
+    let files = [
         "AUTO-MAS.exe",
         "resources/auto-mas-runtime.exe",
-        "resources/preset/startup_preflight/startup_preflight.exe",
         "resources/preset/version-plugins.json",
         "resources/preset/solver-input.json",
     ];
-    for key in hashes
-        .keys()
-        .filter(|name| name.starts_with("resources/preset/startup_preflight/"))
-    {
-        if key
-            .split('/')
-            .any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['\\', ':']))
-        {
-            return Err("发行清单路径无效".into());
-        }
-        if key != "resources/preset/startup_preflight/startup_preflight.exe" {
-            files.push(key.as_str());
-        }
-    }
     for name in files {
-        let expected = manifest["sha256"][name]
-            .as_str()
+        let expected = hashes
+            .get(name)
+            .and_then(|value| value.as_str())
             .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| format!("发行清单缺少有效的 SHA-256: {name}"))?;
         if expected != sha(&stage.join(name))? {

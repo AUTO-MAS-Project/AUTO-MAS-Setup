@@ -12,13 +12,11 @@ use std::{fs, path::Path, process::Command, sync::atomic::AtomicBool};
 fn pack(base: &Path, version: &str, damaged: Option<&str>) -> std::path::PathBuf {
     let src = base.join("payload");
     let setup = base.join("setup.exe");
-    fs::create_dir_all(src.join("resources/preset/startup_preflight/_internal")).unwrap();
+    fs::create_dir_all(src.join("resources/preset")).unwrap();
     let mut hashes = serde_json::Map::new();
     for path in [
         "AUTO-MAS.exe",
         "resources/auto-mas-runtime.exe",
-        "resources/preset/startup_preflight/_internal/python312.dll",
-        "resources/preset/startup_preflight/startup_preflight.exe",
         "resources/preset/version-plugins.json",
         "resources/preset/solver-input.json",
     ] {
@@ -84,7 +82,7 @@ fn packed_install_checks_versions_integrity_and_recovers_in_place() {
     for name in [
         "AUTO-MAS.exe",
         "resources/auto-mas-runtime.exe",
-        "resources/preset/startup_preflight/_internal/python312.dll",
+        "resources/preset/solver-input.json",
     ] {
         let error = apply("v2.0.0", Some(name)).unwrap_err();
         assert!(
