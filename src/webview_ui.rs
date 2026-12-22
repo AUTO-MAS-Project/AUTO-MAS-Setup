@@ -38,6 +38,7 @@ enum UserEvent {
         result: Result<u32, String>,
         launch_path: Option<PathBuf>,
     },
+    HandoffInstalled(PathBuf),
     OperationFinished {
         message: String,
         code: i32,
@@ -204,7 +205,7 @@ pub fn run_webview_ui(
                         "createDesktopIcon": ipc_cli.create_desktop_icon,
                         "createStartMenu": ipc_cli.create_start_menu,
                         "waitForExit": ipc_cli.wait_for_exit || (existing && !ipc_cli.defer_launch_to_parent),
-                        "launchAfterFinish": !ipc_cli.no_launch && !ipc_cli.skip_default_launch,
+                        "launchAfterFinish": ipc_cli.launch_by_default(),
                     });
                     let _ = ipc_proxy.send_event(UserEvent::SendToJs(init_payload.to_string()));
                 }
@@ -289,6 +290,7 @@ pub fn run_webview_ui(
                     let last_exe2 = ipc_last_exe.clone();
                     let chosen_mode = install_mode.unwrap_or(effective_mode);
                     let operation_id = ipc_cli.operation_id.clone();
+                    let silent_handoff = ipc_cli.silent && operation_id.is_some();
 
                     std::thread::spawn(move || {
                         let req = InstallRequest {
@@ -309,6 +311,13 @@ pub fn run_webview_ui(
                             }
                         });
                         let (event, code) = match res {
+                            Ok(done) if silent_handoff => {
+                                // 交接不依赖 WebView 动画或前端再次发送 finish。
+                                let _ = proxy2.send_event(UserEvent::HandoffInstalled(
+                                    PathBuf::from(done.executable_path),
+                                ));
+                                return;
+                            }
                             Ok(done) => {
                                 if let Ok(mut guard) = last_exe2.lock() {
                                     *guard = Some(PathBuf::from(&done.executable_path));
@@ -380,7 +389,6 @@ pub fn run_webview_ui(
         .map_err(|e| format!("WebView2 unavailable: {e}"))?;
 
     let no_cancel = cli.no_cancel;
-    let defer_launch = cli.defer_launch_to_parent;
     let mut instance = guard.take();
     let mut close_pending = false;
     let mut handing_off = false;
@@ -406,6 +414,12 @@ pub fn run_webview_ui(
                 }
             }
             Event::UserEvent(UserEvent::SendToJs(payload)) => send_to_js(&payload),
+            Event::UserEvent(UserEvent::HandoffInstalled(exe)) => {
+                drop(instance.take());
+                let launch = cli.launch_by_default().then_some(exe.as_path());
+                let code = windows_ops::finish_install(launch, &cli);
+                *control_flow = ControlFlow::ExitWithCode(i32::from(code));
+            }
             Event::UserEvent(UserEvent::OperationFinished { message, code }) => {
                 exit_code = code;
                 busy_flag.store(false, Ordering::SeqCst);
@@ -433,7 +447,8 @@ pub fn run_webview_ui(
                 launch_path,
             }) => match result {
                 Ok(code) => {
-                    let code = windows_ops::finish_elevated_install(code, launch_path.as_deref());
+                    let code =
+                        windows_ops::finish_elevated_install(code, launch_path.as_deref(), &cli);
                     *control_flow = ControlFlow::ExitWithCode(code as i32);
                 }
                 Err(err) => {
@@ -458,10 +473,8 @@ pub fn run_webview_ui(
                 }
                 if exit_code == 0 {
                     drop(instance.take());
-                    exit_code = i32::from(windows_ops::finish_install(
-                        launch_path.as_deref(),
-                        defer_launch,
-                    ));
+                    exit_code =
+                        i32::from(windows_ops::finish_install(launch_path.as_deref(), &cli));
                 }
                 *control_flow = ControlFlow::ExitWithCode(exit_code);
             }

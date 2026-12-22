@@ -138,11 +138,10 @@ fn elevate(
     let mut child = cli.clone();
     child.defer_launch_to_parent = !child.uninstall;
     let app = dir.join("AUTO-MAS.exe");
-    let launch_path =
-        (!cli.uninstall && !cli.no_launch && !cli.very_silent).then_some(app.as_path());
+    let launch_path = cli.launch_by_default().then_some(app.as_path());
     match windows_ops::relaunch_elevated_and_wait(&child.to_windows_cmdline(Some(&dir))) {
         Ok(code) => {
-            let code = windows_ops::finish_elevated_install(code, launch_path);
+            let code = windows_ops::finish_elevated_install(code, launch_path, cli);
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
         Err(err) => {
@@ -189,13 +188,11 @@ fn run_headless_install(
     let cancel = AtomicBool::new(false);
     match engine::run_install(exe_path, &payload, &req, &cancel, |_| {}) {
         Ok(result) => {
-            let launch = (!cli.no_launch && !cli.very_silent && !cli.skip_default_launch)
+            let launch = cli
+                .launch_by_default()
                 .then(|| std::path::Path::new(&result.executable_path));
             drop(guard.take());
-            ExitCode::from(windows_ops::finish_install(
-                launch,
-                cli.defer_launch_to_parent,
-            ))
+            ExitCode::from(windows_ops::finish_install(launch, cli))
         }
         Err(err) => {
             if !cli.very_silent {
