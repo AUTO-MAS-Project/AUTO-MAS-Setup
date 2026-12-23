@@ -17,6 +17,12 @@ cargo build --locked --release
 
 `win-unpacked` 由 [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS) 构建，包含 Electron 应用、Runtime 和该版本的插件预置。主仓在打包时通过固定提交 SHA 调用本仓的 Composite Action，并对生成的完整安装包做冒烟测试和签名。Action 接收 `version-tag`、`source-dir`、`output-path`、`install-mode` 和 `zstd-level`，并返回供调用方复用的 `packer` 和 `stub` 路径。
 
+### 在未签名的 Windows CI 中复用工具包
+
+使用 [Releases](https://github.com/AUTO-MAS-Project/AUTO-MAS-Setup/releases) 的稳定版本。将标签和同一发行版 `SHA256SUMS.txt` 中的工具包 SHA-256 一起固定在调用方。下载 `AUTO-MAS-Setup-Toolkit-windows-x64.zip`，校验通过后从 ZIP 根目录取出 `mas-pack.exe` 和 `auto-mas-setup.exe`。下载失败或摘要不匹配时应停止打包。更新工具版本时同时复核标签与摘要。
+
+每次仍使用当前应用目录执行打包和安装验证。需要从源码构建时继续使用固定提交的 Composite Action。正式签名和发版流程保持不变。
+
 ## MAS 接口
 
 - **初装、升级和卸载**兼容当前调用方传入的 Inno 风格参数，包括 `/SP-`、`/SILENT`、`/VERYSILENT`、`/NOCANCEL`、`/FORCECLOSEAPPLICATIONS`、`/LANG`、`/DIR` 和 `/UNINSTALL`。
