@@ -16,9 +16,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test pinned toolkit selection and fallback offline
-        shell: pwsh
-        run: pwsh -NoLogo -NoProfile -NonInteractive -File scripts/test-resolve-toolkit.ps1
       - name: Test and build toolkit
         shell: pwsh
         run: |
@@ -34,33 +31,30 @@ jobs:
         shell: pwsh
         run: |
           $archive = 'AUTO-MAS-Setup-Toolkit-windows-x64.zip'
-          Compress-Archive -LiteralPath 'target/release/mas-pack.exe', 'target/release/auto-mas-setup.exe', 'LICENSE', 'README.md' -DestinationPath $archive
+          $files = 'target/release/mas-pack.exe', 'target/release/auto-mas-setup.exe', 'LICENSE', 'README.md'
+          Compress-Archive -LiteralPath $files -DestinationPath $archive
+          # Release consumers expect the same files at the root of a single ZIP.
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $archive).Path)
+          try {
+            if ($zip.Entries.Count -ne $files.Count) { throw 'Unexpected toolkit layout' }
+            foreach ($file in $files) {
+              $entry = $zip.GetEntry((Split-Path -Leaf $file))
+              if (!$entry -or !$entry.Length) { throw "Missing toolkit file: $file" }
+              $stream = $entry.Open()
+              try { $packed = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+              finally { $stream.Dispose() }
+              if ($packed -cne (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash) { throw "Corrupt toolkit file: $file" }
+            }
+          } finally { $zip.Dispose() }
           $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath 'SHA256SUMS.txt' -Value "$hash  $archive" -Encoding ascii
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        id: archive
         with:
           name: AUTO-MAS-Setup-Toolkit-windows-x64
           path: |
             AUTO-MAS-Setup-Toolkit-windows-x64.zip
             SHA256SUMS.txt
           if-no-files-found: error
-      - name: Show pins for unsigned CI packages
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: pwsh
-        env:
-          ARTIFACT_ID: ${{ steps.archive.outputs.artifact-id }}
-          DIGEST: ${{ steps.archive.outputs.artifact-digest }}
-        run: |
-          $hash = $env:DIGEST -replace '^sha256:', ''
-          @(
-            '### Windows x64 toolkit'
-            '```yaml'
-            "toolkit-revision: $env:GITHUB_SHA"
-            "toolkit-artifact-id: '$env:ARTIFACT_ID'"
-            "toolkit-digest: sha256:$hash"
-            '```'
-          ) >> $env:GITHUB_STEP_SUMMARY
 
   release:
     if: github.ref_type == 'tag'

@@ -17,11 +17,11 @@ cargo build --locked --release
 
 `win-unpacked` 由 [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS) 构建，包含 Electron 应用、Runtime 和该版本的插件预置。主仓在打包时通过固定提交 SHA 调用本仓的 Composite Action，并对生成的完整安装包做冒烟测试和签名。Action 接收 `version-tag`、`source-dir`、`output-path`、`install-mode` 和 `zstd-level`，并返回供调用方复用的 `packer` 和 `stub` 路径。
 
-### 复用已验证的工具包
+### 在未签名的 Windows CI 中复用工具包
 
-未签名的 Windows x64 验证包可选用 `main` 推送成功后生成的工具包。固定 Action 自身的完整提交 SHA，再从该次 Windows toolkit 运行摘要中复制 `toolkit-revision`、`toolkit-artifact-id` 和 `toolkit-digest`。摘要绑定的是 GitHub 制品外层 ZIP。调用任务需有 `actions: read` 权限。
+使用 [Releases](https://github.com/AUTO-MAS-Project/AUTO-MAS-Setup/releases) 的稳定版本。将标签和同一发行版 `SHA256SUMS.txt` 中的工具包 SHA-256 一起固定在调用方。下载 `AUTO-MAS-Setup-Toolkit-windows-x64.zip`，校验通过后从 ZIP 根目录取出 `mas-pack.exe` 和 `auto-mas-setup.exe`。下载失败或摘要不匹配时应停止打包。更新工具版本时同时复核标签与摘要。
 
-Action 核对来源仓库、工作流、事件、分支、提交、平台、运行结论和制品摘要。制品过期、读取失败或校验不符时，按 `toolkit-revision` 拉取同一版本源码并运行锁定的测试和构建。两条路径都要重新打包当前应用并由宿主完成安装验证。未指定 `toolkit-revision` 时仍构建 Action 自带的源码。
+每次仍使用当前应用目录执行打包和安装验证。需要从源码构建时继续使用固定提交的 Composite Action。正式签名和发版流程保持不变。
 
 ## MAS 接口
 
