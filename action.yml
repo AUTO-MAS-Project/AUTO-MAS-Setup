@@ -17,6 +17,15 @@ inputs:
   zstd-level:
     description: Zstd compression level (1–22).
     default: '15'
+  toolkit-revision:
+    description: Optional full Setup commit for both the verified toolkit and source fallback.
+    default: ''
+  toolkit-artifact-id:
+    description: Artifact ID from a successful Windows toolkit push to main.
+    default: ''
+  toolkit-digest:
+    description: Pinned SHA-256 of the GitHub artifact archive, including the sha256 prefix.
+    default: ''
 
 outputs:
   packer:
@@ -29,14 +38,32 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Resolve pinned Windows toolkit
+      id: resolve
+      if: inputs.toolkit-revision != ''
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REVISION: ${{ inputs.toolkit-revision }}
+        ARTIFACT_ID: ${{ inputs.toolkit-artifact-id }}
+        DIGEST: ${{ inputs.toolkit-digest }}
+      run: |
+        & (Join-Path $env:GITHUB_ACTION_PATH 'scripts/resolve-toolkit.ps1') -Revision $env:REVISION -ArtifactId $env:ARTIFACT_ID -Digest $env:DIGEST
+
     - name: Check Rust dependencies
       id: lock
+      if: steps.resolve.outputs.toolkit == ''
       shell: pwsh
+      env:
+        PINNED_SOURCE: ${{ steps.resolve.outputs.source }}
       run: |
-        $lock = Join-Path $env:GITHUB_ACTION_PATH 'Cargo.lock'
+        $source = if ($env:PINNED_SOURCE) { $env:PINNED_SOURCE } else { $env:GITHUB_ACTION_PATH }
+        $lock = Join-Path $source 'Cargo.lock'
+        "source=$source" >> $env:GITHUB_OUTPUT
         "sha=$((Get-FileHash -LiteralPath $lock).Hash)" >> $env:GITHUB_OUTPUT
 
     - name: Cache Rust dependencies
+      if: steps.resolve.outputs.toolkit == ''
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -45,10 +72,27 @@ runs:
           ~/.cargo/git/db/
         key: ${{ runner.os }}-${{ runner.arch }}-mas-setup-${{ steps.lock.outputs.sha }}
 
-    - name: Test, build and package
+    - name: Test and build from source
+      if: steps.resolve.outputs.toolkit == ''
+      id: build
+      shell: pwsh
+      env:
+        SETUP_SOURCE: ${{ steps.lock.outputs.source }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $manifest = Join-Path $env:SETUP_SOURCE 'Cargo.toml'
+        $env:CARGO_TARGET_DIR = Join-Path $env:SETUP_SOURCE 'target'
+        cargo test --locked --manifest-path $manifest
+        if ($LASTEXITCODE -ne 0) { throw 'Setup tests failed' }
+        cargo build --locked --release --manifest-path $manifest
+        if ($LASTEXITCODE -ne 0) { throw 'Setup build failed' }
+        "toolkit=$(Join-Path $env:CARGO_TARGET_DIR 'release')" >> $env:GITHUB_OUTPUT
+
+    - name: Package the current application
       id: package
       shell: pwsh
       env:
+        TOOLKIT: ${{ steps.resolve.outputs.toolkit || steps.build.outputs.toolkit }}
         VERSION_TAG: ${{ inputs.version-tag }}
         SOURCE_DIR: ${{ inputs.source-dir }}
         OUTPUT_PATH: ${{ inputs.output-path }}
@@ -56,14 +100,8 @@ runs:
         ZSTD_LEVEL: ${{ inputs.zstd-level }}
       run: |
         $ErrorActionPreference = 'Stop'
-        $manifest = Join-Path $env:GITHUB_ACTION_PATH 'Cargo.toml'
-        $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_ACTION_PATH 'target'
-        cargo test --locked --manifest-path $manifest
-        if ($LASTEXITCODE -ne 0) { throw 'Setup tests failed' }
-        cargo build --locked --release --manifest-path $manifest
-        if ($LASTEXITCODE -ne 0) { throw 'Setup build failed' }
-        $packer = Join-Path $env:CARGO_TARGET_DIR 'release/mas-pack.exe'
-        $stub = Join-Path $env:CARGO_TARGET_DIR 'release/auto-mas-setup.exe'
+        $packer = Join-Path $env:TOOLKIT 'mas-pack.exe'
+        $stub = Join-Path $env:TOOLKIT 'auto-mas-setup.exe'
         & $packer --stub $stub --source $env:SOURCE_DIR --output $env:OUTPUT_PATH `
           --version $env:VERSION_TAG --mode $env:INSTALL_MODE --zstd-level $env:ZSTD_LEVEL
         if ($LASTEXITCODE -ne 0) { throw 'Setup packaging failed' }
