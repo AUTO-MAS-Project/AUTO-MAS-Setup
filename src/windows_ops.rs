@@ -146,13 +146,14 @@ mod imp {
     use windows::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
         QueryFullProcessImageNameW, WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     use windows::Win32::UI::Shell::{
-        FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
-        FileOpenDialog, IFileOpenDialog, IShellLinkW, SHGetKnownFolderPath, ShellExecuteExW,
-        ShellExecuteW, ShellLink, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KNOWN_FOLDER_FLAG,
-        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
+        FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs,
+        FOLDERID_PublicDesktop, FileOpenDialog, IFileOpenDialog, IShellLinkW, SHGetKnownFolderPath,
+        ShellExecuteExW, ShellExecuteW, ShellLink, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+        KNOWN_FOLDER_FLAG, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_SHOWNORMAL,
@@ -550,6 +551,26 @@ mod imp {
             CoTaskMemFree(Some(pwstr.0 as *const _));
             result
         }
+    }
+
+    pub fn local_app_data_dir() -> Option<PathBuf> {
+        known_folder(&FOLDERID_LocalAppData).filter(|p| p.is_absolute())
+    }
+
+    pub fn open_process_for_wait(pid: u32) -> Option<SingleInstanceGuard> {
+        unsafe {
+            OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
+                .ok()
+                .map(|handle| SingleInstanceGuard { handle })
+        }
+    }
+
+    pub fn wait_process_exit(handle: SingleInstanceGuard, timeout: Duration) {
+        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        unsafe {
+            let _ = WaitForSingleObject(handle.handle, millis);
+        }
+        drop(handle);
     }
 
     pub fn pick_folder_dialog() -> Option<PathBuf> {
@@ -1207,6 +1228,10 @@ mod imp {
     }
 
     pub fn pick_folder_dialog() -> Option<PathBuf> {
+        None
+    }
+
+    pub fn local_app_data_dir() -> Option<PathBuf> {
         None
     }
 
