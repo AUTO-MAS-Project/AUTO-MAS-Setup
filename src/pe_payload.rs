@@ -378,7 +378,7 @@ mod tests {
             InstallMode::Incremental,
             vec![
                 "old-obsolete.dll".to_string(),
-                r"resources\obsolete.dll".to_string(),
+                r".\resources\obsolete.dll".to_string(),
             ],
             3,
         )

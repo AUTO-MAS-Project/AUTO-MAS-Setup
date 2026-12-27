@@ -318,8 +318,13 @@ pub fn pack(opt: &PackOptions) -> io::Result<PayloadManifest> {
     let mut deleted: Vec<_> = opt
         .delete_files
         .iter()
-        .map(|p| p.replace('\\', "/"))
-        .collect();
+        .map(|name| {
+            let normalized = name.replace('\\', "/");
+            let clean = crate::engine::validate_relative_entry_path(Path::new(&normalized))
+                .map_err(invalid)?;
+            Ok(clean.to_string_lossy().replace('\\', "/"))
+        })
+        .collect::<io::Result<_>>()?;
     if let Some(base) = &opt.base {
         let mut old = Vec::new();
         scan(base, base, "", &mut old)?;
