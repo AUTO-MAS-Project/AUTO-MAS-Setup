@@ -11,6 +11,9 @@ inputs:
   output-path:
     description: Path to the generated single-file installer.
     default: AUTO-MAS-Setup.exe
+  bundle-updater:
+    description: Set to false for legacy releases whose Runtime lacks the shared install guard.
+    default: 'true'
   updater-path:
     description: Path to the separately signed updater. Defaults to the locally built binary for CI.
     default: ''
@@ -61,6 +64,7 @@ runs:
         VERSION_TAG: ${{ inputs.version-tag }}
         SOURCE_DIR: ${{ inputs.source-dir }}
         OUTPUT_PATH: ${{ inputs.output-path }}
+        BUNDLE_UPDATER: ${{ inputs.bundle-updater }}
         UPDATER: ${{ inputs.updater-path }}
         BOOTSTRAP: ${{ inputs.bootstrap-dir }}
         INSTALL_MODE: ${{ inputs.install-mode }}
@@ -78,7 +82,15 @@ runs:
         $updater = Join-Path $env:CARGO_TARGET_DIR 'release/auto-mas-updater.exe'
         if ($env:UPDATER) { $updater = (Resolve-Path -LiteralPath $env:UPDATER).Path }
         $optional = @()
-        if ($env:INSTALL_MODE -eq 'full') { $optional += @('--updater', $updater) }
+        if ($env:INSTALL_MODE -eq 'full') {
+          if ($env:BUNDLE_UPDATER -eq 'false') {
+            if ($env:UPDATER) { throw 'Cannot supply updater-path when bundle-updater is false' }
+            $optional += '--without-updater'
+            $updater = ''
+          } elseif ($env:BUNDLE_UPDATER -eq 'true') {
+            $optional += @('--updater', $updater)
+          } else { throw 'Invalid bundle-updater input' }
+        }
         if ($env:BOOTSTRAP) { $optional += @('--bundle-bootstrap', $env:BOOTSTRAP) }
         & $packer --stub $stub --source $env:SOURCE_DIR --output $env:OUTPUT_PATH `
           --version $env:VERSION_TAG --mode $env:INSTALL_MODE --zstd-level $env:ZSTD_LEVEL @optional

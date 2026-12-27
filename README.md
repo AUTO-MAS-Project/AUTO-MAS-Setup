@@ -18,7 +18,7 @@ $version = 'v5.10.0'
 & $pack --update-manifest "AUTO-MAS-Update-Manifest-$version-x64.json" --version $version --min-updater-version v0.1.1 --full full.maspkg --delta delta.maspkg
 ```
 
-- `win-unpacked` 含 Electron、Runtime 和插件预置。初装时由 `--updater` 单独提供常驻的 `updater/auto-mas-updater.exe`。正式包须使用已签名的 Updater。独立载荷不包含常驻更新器、运行状态或用户配置。
+- `win-unpacked` 含 Electron、Runtime 和插件预置。初装时由 `--updater` 单独提供常驻的 `updater/auto-mas-updater.exe`。正式包须使用已签名的 Updater。过渡期仍使用不支持安装互斥的旧 Runtime 时，可用 `--without-updater`（Action 传 `bundle-updater: false`）仅发行完整安装器。独立载荷不包含常驻更新器、运行状态或用户配置。
 - 新包使用 AMASPK02 分块索引，按内容去重并行压缩。安装时按存储介质调节并发，跳过本地相同的文件。仍可读取 AMASPK01 安装包。旧的 `--mode incremental` 和 `--delete-file` 接口保留。
 - `--base` 指向上一版解包目录，可用 `& $pack --extract full.maspkg --output .\previous` 从该版全量载荷还原到新目录。每个基线单独打包，清单接受零到两个不同基线的 `--delta`。保留旧版文件和删除项，变更文件按大小和压缩收益决定是否使用 Zstd 字典差分。
 - 可在初装打包时传 `--bundle-bootstrap <目录>`。安装成功后写入 `runtime/bootstrap-cache/`，最后发布 `.ready`。按 Runtime 固定版本放入 `uv/uv-x86_64-pc-windows-msvc.zip`、`python/<日期>/cpython-3.12.13+<日期>-x86_64-pc-windows-msvc-install_only_stripped.tar.gz` 和 `wheels/*.whl`。Runtime 只读复用通过校验的文件，缓存不可用时照常联网。

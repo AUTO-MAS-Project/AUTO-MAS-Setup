@@ -120,7 +120,7 @@ fn dictionary_delta_and_resumed_full_repair_keep_the_handoff_read_only() {
         let service = std::thread::spawn(move || {
             let mut requests = Vec::new();
             let until = Instant::now() + Duration::from_secs(15);
-            while requests.len() < if drift { 5 } else { 4 } {
+            while requests.len() < if drift { 6 } else { 4 } {
                 if Instant::now() >= until {
                     break;
                 }
@@ -147,6 +147,8 @@ fn dictionary_delta_and_resumed_full_repair_keep_the_handoff_read_only() {
                     br#"{"code":0,"data":{"version_name":"v2.0.0"}}"#.to_vec()
                 } else if line.contains("/OTA_Test/") {
                     br#"{"code":7001,"msg":"do not log cdk=FAKE-ONLY"}"#.to_vec()
+                } else if drift && line.contains("/cnb/") && line.contains(".json ") {
+                    b"stale manifest".to_vec()
                 } else if line.contains(".json ") {
                     fs::read(&manifest).unwrap()
                 } else if line.contains("/delta.maspkg ") {
@@ -202,21 +204,25 @@ fn dictionary_delta_and_resumed_full_repair_keep_the_handoff_read_only() {
             &Sources {
                 github: &addr,
                 mirror: &addr,
-                cnb: &addr,
+                cnb: &format!("{addr}/cnb"),
             },
         )
         .unwrap();
         let requests = service.join().unwrap();
-        assert_eq!(requests.len(), if drift { 5 } else { 4 });
+        let auth = if drift { 3 } else { 2 };
+        assert!(requests[1].contains("/cnb/"));
+        assert_eq!(requests.len(), if drift { 6 } else { 4 });
         for (i, h) in requests.iter().enumerate() {
-            assert_eq!(h.contains("cdk="), i == 2);
-            assert_eq!(h.contains("FAKE-ONLY"), i == 2);
+            assert_eq!(h.contains("cdk="), i == auth);
+            assert_eq!(h.contains("FAKE-ONLY"), i == auth);
         }
         assert!(requests[0].contains("/AUTO_MAS/latest?"));
-        assert!(requests[2].contains("/OTA_Test/latest?"));
-        assert!(requests[3].contains("delta.maspkg"));
+        assert!(requests[auth].contains("/OTA_Test/latest?"));
+        assert!(requests[auth + 1].contains("delta.maspkg"));
         if drift {
-            assert!(requests[4].to_lowercase().contains("range: bytes=12-"));
+            assert!(requests[auth + 2]
+                .to_lowercase()
+                .contains("range: bytes=12-"));
             assert!(!partial.exists());
             assert_eq!(result.install_mode, InstallMode::Full);
         } else {
@@ -230,5 +236,67 @@ fn dictionary_delta_and_resumed_full_repair_keep_the_handoff_read_only() {
         assert!(!root.join(".auto-mas-installing").exists());
         engine::lock_install_directory(&root).unwrap();
         fs::remove_dir_all(temp).unwrap()
+    }
+}
+
+#[test]
+fn cancellation_releases_stalled_requests_and_partial_file() {
+    use std::io::Read;
+    for headers in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let sources = Sources {
+            github: &origin,
+            mirror: &origin,
+            cnb: &origin,
+        };
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let signal = cancelled.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap() > 2 {}
+            if headers {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")
+                    .unwrap();
+            } else {
+                signal.store(true, Ordering::Relaxed);
+            }
+            // 不再发送数据，只等待客户端主动断开。
+            let closed = stream.read(&mut [0]);
+            assert!(
+                !matches!(closed,Err(ref e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
+            );
+        });
+        let client = client(&Settings::default(), true, &sources, &cancelled).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("mas-cancel-{}-{headers}.part", std::process::id()));
+        let mut out = File::create_new(&path).unwrap();
+        let asset = Asset {
+            asset: "test.maspkg".into(),
+            size: 6,
+            sha256: String::new(),
+            from_version: None,
+        };
+        let result = download(
+            &client,
+            Url::parse(&origin).unwrap(),
+            &asset,
+            &mut out,
+            &cancelled,
+            |_| cancelled.store(true, Ordering::Relaxed),
+        );
+        assert_eq!(result, Err("cancelled"));
+        drop(out);
+        drop(client);
+        let partial = fs::read(&path).unwrap();
+        assert_eq!(partial, if headers { b"abc".as_slice() } else { &[] });
+        fs::remove_file(&path).unwrap();
+        server.join().unwrap();
     }
 }

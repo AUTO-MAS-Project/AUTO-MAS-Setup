@@ -314,7 +314,12 @@ pub fn pack(opt: &PackOptions) -> io::Result<PayloadManifest> {
         scan(path, path, CACHE, &mut input)?
     }
     input.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut deleted = opt.delete_files.clone();
+    // 兼容旧版 Windows 命令行。索引仍统一使用正斜线并执行相同的路径校验。
+    let mut deleted: Vec<_> = opt
+        .delete_files
+        .iter()
+        .map(|p| p.replace('\\', "/"))
+        .collect();
     if let Some(base) = &opt.base {
         let mut old = Vec::new();
         scan(base, base, "", &mut old)?;

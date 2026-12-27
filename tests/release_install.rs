@@ -186,15 +186,51 @@ fn repair_skips_intact_chunks_and_preserves_imported_data_and_bootstrap() {
             |_| {},
         )
     };
-    apply(&CliOptions {
+    let import = CliOptions {
         portable: Some(old),
         ..Default::default()
-    })
-    .unwrap();
+    };
+    let cancelled = AtomicBool::new(false);
+    let result = updater::run(
+        &setup,
+        Some(&read_embedded_payload(&setup).unwrap()),
+        &import,
+        &req,
+        &cancelled,
+        |event| {
+            if let auto_mas_installer::engine::InstallEvent::Progress { percent, .. } = event {
+                if percent >= 95.0 {
+                    assert!(target.join("config/profile").is_file());
+                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        },
+    );
+    assert_eq!(result.unwrap_err(), "cancelled");
+    assert!(!target.join("config").exists());
+    apply(&import).unwrap();
     assert!(!target.join("runtime-state").exists());
     assert!(target.join("runtime/bootstrap-cache/.ready").is_file());
     let wheel = target.join("runtime/bootstrap-cache/wheels/test.whl");
     assert!(wheel.metadata().unwrap().permissions().readonly());
+    // 校验后旧进程退出前有普通依赖被移走，不能再报告安装成功或提交新版本。
+    let repair = CliOptions::parse(["/REPAIR"]);
+    let change = updater::run(
+        &setup,
+        Some(&read_embedded_payload(&setup).unwrap()),
+        &repair,
+        &req,
+        &AtomicBool::new(false),
+        |event| {
+            if let auto_mas_installer::engine::InstallEvent::Progress { percent, .. } = event {
+                if percent == 89.0 {
+                    fs::remove_file(target.join("resource.bin")).unwrap();
+                }
+            }
+        },
+    );
+    assert!(change.unwrap_err().starts_with("[11]"));
+    assert!(!target.join(".auto-mas-installing").exists());
     fs::write(target.join("resource.bin"), b"bad").unwrap();
     // 坏掉的载荷块不能被读取，但相同已装文件仍须通过 SHA-256 复核。
     let pkg = read_embedded_payload(&setup).unwrap();
@@ -204,7 +240,6 @@ fn repair_skips_intact_chunks_and_preserves_imported_data_and_bootstrap() {
     let mut bytes = fs::read(&setup).unwrap();
     bytes[offset as usize] ^= 1;
     fs::write(&setup, bytes).unwrap();
-    let repair = CliOptions::parse(["/REPAIR"]);
     apply(&repair).unwrap();
     assert_eq!(fs::read(target.join("resource.bin")).unwrap(), b"new");
     assert_eq!(fs::read(target.join("config/profile")).unwrap(), b"user");

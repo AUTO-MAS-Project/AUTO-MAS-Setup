@@ -761,7 +761,11 @@ mod imp {
             include_str!("uninstall.ps1"),
         ] {
             for line in script.lines() {
-                source.push_str(line.trim_start_matches([' ', '\t']));
+                let line = line.trim_start_matches([' ', '\t']);
+                if line.starts_with('#') || line.is_empty() {
+                    continue;
+                }
+                source.push_str(line);
                 source.push('\n');
             }
         }
@@ -867,6 +871,16 @@ try {
 if (-not $refused) { throw 'PowerShell must respect the Rust installer lock' }
 $tempRoot = Split-Path -Parent $rustLockPath
 Assert-AutoMasPlainInstallRoot $tempRoot
+$cache = Join-Path $tempRoot 'runtime\bootstrap-cache'
+[void][IO.Directory]::CreateDirectory((Join-Path $cache 'wheels'))
+foreach ($rel in @('.ready', 'wheels\preset.whl')) {
+    $path = Join-Path $cache $rel
+    [IO.File]::WriteAllText($path, 'fixture')
+    [IO.File]::SetAttributes($path, [IO.FileAttributes]::ReadOnly)
+}
+Unlock-AutoMasCache $cache
+[IO.Directory]::Delete($cache, $true)
+Unlock-AutoMasCache $cache
 $missing = Join-Path $tempRoot 'missing'
 Assert-AutoMasPlainInstallRoot $missing -AllowMissing
 $refused = $false

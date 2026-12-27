@@ -522,6 +522,7 @@ where
     }
 
     // Phase 3: Atomic staging swap with full backup & rollback on any write error
+    let mut imported_dirs = Vec::new();
     let mut moved_new = Vec::<PathBuf>::new();
     let mut backed_up = Vec::<PathBuf>::new();
     let mut shortcuts = windows_ops::ShortcutChanges::default();
@@ -546,11 +547,16 @@ where
             if dst.is_dir() {
                 return Err(format!("目标文件与已有目录冲突: {}", rel.display()));
             }
-            if imported_start.is_some_and(|i| idx >= i)
-                && rel != Path::new(VERSION_FILE)
-                && dst.exists()
-            {
-                return Err("导入过程中目标已出现用户数据，已停止覆盖".into());
+            if imported_start.is_some_and(|i| idx >= i) && rel != Path::new(VERSION_FILE) {
+                // 导入清单中父目录在前。只创建此前不存在的目录，回滚时只移除仍为空的目录。
+                if src.is_dir() {
+                    fs::create_dir(&dst).map_err(|e| format!("创建导入目录失败: {e}"))?;
+                    imported_dirs.push(dst);
+                    continue;
+                }
+                if dst.try_exists().map_err(|e| e.to_string())? {
+                    return Err("导入过程中目标已出现用户数据，已停止覆盖".into());
+                }
             }
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)
@@ -647,6 +653,13 @@ where
             if let Err(e) = fs::remove_file(install_dir.join(rel)) {
                 if e.kind() != io::ErrorKind::NotFound {
                     errors.push(format!("移除新文件 {}：{e}", rel.display()));
+                }
+            }
+        }
+        for dir in imported_dirs.iter().rev() {
+            if let Err(e) = fs::remove_dir(dir) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    errors.push(format!("无法移除导入目录 {}：{e}", dir.display()));
                 }
             }
         }

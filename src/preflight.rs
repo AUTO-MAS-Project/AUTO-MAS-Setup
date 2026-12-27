@@ -198,6 +198,7 @@ pub(crate) fn import(
         }
         if meta.is_dir() {
             fs::create_dir_all(stage.join(&rel)).map_err(|e| e.to_string())?;
+            paths.push(rel.clone());
             for entry in fs::read_dir(&file).map_err(|e| e.to_string())? {
                 pending.push(rel.join(entry.map_err(|e| e.to_string())?.file_name()));
             }

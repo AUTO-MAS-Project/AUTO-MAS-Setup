@@ -182,3 +182,15 @@ function Open-AutoMasUninstallMarker([string]$marker) {
     return [IO.FileStream]::new($marker, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
         $share, 4096, [IO.FileOptions]::DeleteOnClose)
 }
+
+function Unlock-AutoMasCache([string]$path) {
+    Assert-AutoMasPlainInstallRoot $path -AllowMissing
+    if (![IO.Directory]::Exists($path)) { return }
+    foreach ($item in (Get-ChildItem -LiteralPath $path -Force)) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType) {
+            throw 'Link in bootstrap cache.'
+        }
+        if ($item.PSIsContainer) { Unlock-AutoMasCache $item.FullName }
+        elseif ($item.IsReadOnly) { $item.IsReadOnly = $false }
+    }
+}

@@ -26,6 +26,9 @@ try {
             $markerName = '.auto-mas-installing'
             $marker = Join-Path $target $markerName
             Assert-AutoMasNoInstallMarker $marker
+            $runtime = Join-Path $target 'runtime'
+            Assert-AutoMasPlainInstallRoot $runtime -AllowMissing
+            Unlock-AutoMasCache (Join-Path $runtime 'bootstrap-cache')
             $launcher = Join-Path $target 'AUTO-MAS.exe'
             if (Test-Path -LiteralPath $launcher) {
                 $markerHandle = Open-AutoMasUninstallMarker $marker

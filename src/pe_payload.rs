@@ -376,12 +376,18 @@ mod tests {
             &out,
             "v5.10.0",
             InstallMode::Incremental,
-            vec!["old-obsolete.dll".to_string()],
+            vec![
+                "old-obsolete.dll".to_string(),
+                r"resources\obsolete.dll".to_string(),
+            ],
             3,
         )
         .unwrap();
         assert_eq!(packed.install_mode, InstallMode::Incremental);
-        assert_eq!(packed.delete_files, vec!["old-obsolete.dll".to_string()]);
+        assert_eq!(
+            packed.delete_files,
+            ["old-obsolete.dll", "resources/obsolete.dll"]
+        );
 
         // Flip 1 byte inside payload region
         let mut bytes = fs::read(&out).unwrap();

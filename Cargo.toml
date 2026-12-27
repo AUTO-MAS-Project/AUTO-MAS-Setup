@@ -33,7 +33,8 @@ rayon = "1"
 xxhash-rust = { version = "0.8", features = ["std","xxh3"] }
 semver = "1"
 serde_yaml_ng = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "socks"] }
+tokio = { version = "1", features = ["rt", "time"] }
 num_cpus = "1"
 fs2 = "0.4"
 

@@ -96,9 +96,14 @@ pub(crate) fn verify_retained(
 ) -> Result<(), String> {
     for e in retained {
         let b = &pkg.manifest.index.blobs[e.blob_id];
-        if (critical(&e.path) || b.chunk.is_none())
-            && package::hash_file(&root.join(&e.path)).ok().as_ref() != Some(&b.sha256)
-        {
+        let path = plain_target(root, Path::new(&e.path)).map_err(|e| e.to_string())?;
+        // 等待旧进程退出期间，外部程序可能移走甚至改写已跳同的文件。
+        let intact = if critical(&e.path) || b.chunk.is_none() {
+            package::hash_file(&path).ok().as_ref() == Some(&b.sha256)
+        } else {
+            identical(&path, b)
+        };
+        if !intact {
             return Err(format!("[11] 基线校验失败: {}", e.path));
         }
     }

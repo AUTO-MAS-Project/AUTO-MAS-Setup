@@ -25,8 +25,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut deltas = Vec::new();
     let mut minimum = None;
     let mut rid = None;
+    let mut bundle_updater = true;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if arg == "--without-updater" {
+            bundle_updater = false;
+            continue;
+        }
         let value = args.next().ok_or_else(|| format!("缺少参数值 {arg}"))?;
         match arg.as_str() {
             "--stub" => opt.stub = Some(value.into()),
@@ -82,7 +87,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if opt.source.as_os_str().is_empty() || opt.output.as_os_str().is_empty() {
         return Err("需要 --source <目录> --output <安装包或 .maspkg>".into());
     }
-    if opt.mode == InstallMode::Full && opt.base.is_none() && opt.updater.is_none() {
+    if !bundle_updater
+        && (opt.updater.is_some() || opt.stub.is_none() || opt.mode != InstallMode::Full)
+    {
+        return Err("--without-updater 只适用于不带 --updater 的完整安装包".into());
+    }
+    if bundle_updater
+        && opt.mode == InstallMode::Full
+        && opt.base.is_none()
+        && opt.updater.is_none()
+    {
         if let Some(stub) = &opt.stub {
             let sibling = stub.with_file_name("auto-mas-updater.exe");
             // 旧版调用方只有一个无载荷 stub，它同样含 /UPDATE 入口。

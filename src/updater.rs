@@ -4,14 +4,14 @@ use crate::engine::{self, InstallEvent, InstallOptions, InstallRequest, InstallR
 use crate::package::{self, invalid};
 use crate::pe_payload::{self, EmbeddedPayload};
 use crate::{handoff, preflight};
-use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::Client;
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -233,13 +233,48 @@ fn secret(value: &str) -> Option<String> {
     }
 }
 
-fn client(settings: &Settings, redirect: bool, sources: &Sources) -> Result<Client, String> {
+struct Http<'a> {
+    client: Client,
+    runtime: tokio::runtime::Runtime,
+    cancel: &'a AtomicBool,
+}
+
+impl Http<'_> {
+    // 在安装工作线程中驱动请求，取消时直接丢弃当前 future 和响应。
+    // 不把文件句柄交给后台任务，返回后即可释放安装锁、续传或重试。
+    fn receive<T>(
+        &self,
+        operation: impl std::future::Future<Output = reqwest::Result<T>>,
+        error: &'static str,
+    ) -> Result<T, &'static str> {
+        let mut operation = std::pin::pin!(operation);
+        self.runtime.block_on(async {
+            loop {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled");
+                }
+                if let Ok(result) =
+                    tokio::time::timeout(Duration::from_millis(50), &mut operation).await
+                {
+                    return result.map_err(|_| error);
+                }
+            }
+        })
+    }
+}
+
+fn client<'a>(
+    settings: &Settings,
+    redirect: bool,
+    sources: &Sources,
+    cancel: &'a AtomicBool,
+) -> Result<Http<'a>, String> {
     let mut builder = Client::builder()
         .user_agent("AutoMasGui")
         .https_only(sources.github.starts_with("https:"))
         .referer(false)
         .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(900));
+        .read_timeout(Duration::from_secs(30));
     if !redirect {
         builder = builder.redirect(reqwest::redirect::Policy::none())
     }
@@ -252,7 +287,14 @@ fn client(settings: &Settings, redirect: bool, sources: &Sources) -> Result<Clie
         };
         builder = builder.proxy(reqwest::Proxy::all(normalized).map_err(|_| "代理配置无效")?);
     }
-    builder.build().map_err(|_| "无法初始化更新连接".into())
+    Ok(Http {
+        client: builder.build().map_err(|_| "无法初始化更新连接")?,
+        runtime: tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "无法初始化更新连接")?,
+        cancel,
+    })
 }
 
 fn mirror_url(
@@ -283,17 +325,23 @@ fn mirror_url(
     url
 }
 
-fn metadata(client: &Client, url: Url) -> Result<Vec<u8>, &'static str> {
-    let response = client
-        .get(url)
-        .timeout(Duration::from_secs(20))
-        .send()
-        .and_then(|r| r.error_for_status())
+fn metadata(client: &Http, url: Url) -> Result<Vec<u8>, &'static str> {
+    let request = client.client.get(url).timeout(Duration::from_secs(20));
+    let mut response = client
+        .receive(async { request.send().await }, "metadata_http")?
+        .error_for_status()
         .map_err(|_| "metadata_http")?;
-    package::bounded_read(response, 1 << 20).map_err(|_| "metadata_read")
+    let mut bytes = Vec::new();
+    while let Some(chunk) = client.receive(response.chunk(), "metadata_read")? {
+        if bytes.len() + chunk.len() > 1 << 20 {
+            return Err("metadata_read");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
-fn mirror(client: &Client, url: Url, target: &str) -> Result<Value, &'static str> {
+fn mirror(client: &Http, url: Url, target: &str) -> Result<Value, &'static str> {
     let data: Value = serde_json::from_slice(&metadata(client, url)?).map_err(|_| "mirror_json")?;
     match data["code"].as_i64() {
         Some(0) => (),
@@ -308,8 +356,8 @@ fn mirror(client: &Client, url: Url, target: &str) -> Result<Value, &'static str
 
 struct Session<'a> {
     sources: &'a Sources<'a>,
-    client: Client,
-    auth: Client,
+    client: Http<'a>,
+    auth: Http<'a>,
     config: Settings,
     manifest: &'a Manifest,
     current: String,
@@ -379,33 +427,28 @@ impl Session<'_> {
         if meta.len() == asset.size && verified(&mut out, asset) {
             return Ok((path, out));
         }
-        if meta.len() >= asset.size {
-            out.set_len(0).map_err(|_| "更新缓存不可写")?
-        }
+        let cached = if meta.len() >= asset.size {
+            out.set_len(0).map_err(|_| "更新缓存不可写")?;
+            0
+        } else {
+            meta.len()
+        };
         let target = &self.manifest.version;
         if fs2::available_space(&self.cache).map_err(|_| "无法确认下载缓存空间")?
-            < asset.size.saturating_sub(meta.len())
+            < asset.size.saturating_sub(cached)
         {
             return Err("[13] 更新包下载空间不足".into());
         }
-        let github = Url::parse(&format!("{}/{target}/{}", self.sources.github, asset.asset))
-            .map_err(|_| "更新地址无效")?;
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        let result = if self.config.source.eq_ignore_ascii_case("CNB") {
-            let url = Url::parse(&format!("{}/{target}/{}", self.sources.cnb, asset.asset))
-                .map_err(|_| "更新地址无效")?;
-            download(
-                &self.client,
-                url,
-                asset,
-                &mut out,
-                self.cancel,
-                &mut progress,
-            )
-        } else if self.mirror_enabled {
-            self.mirror_link(asset, slot).and_then(|url| {
+        let check_cancel = || {
+            if self.cancel.load(Ordering::Relaxed) {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
+        if self.mirror_enabled {
+            match self.mirror_link(asset, slot).and_then(|url| {
                 download(
                     &self.client,
                     url,
@@ -414,27 +457,44 @@ impl Session<'_> {
                     self.cancel,
                     &mut progress,
                 )
-            })
-        } else {
-            Err("github")
-        };
-        if let Err(reason) = result {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err("cancelled".into());
+            }) {
+                Ok(()) => return Ok((path, out)),
+                Err(reason) => {
+                    self.mirror_enabled = false;
+                    preflight::log(reason, 1)
+                }
             }
-            if self.mirror_enabled {
-                self.mirror_enabled = false;
-                preflight::log(reason, 1)
-            }
-            download(&self.client, github, asset, &mut out, self.cancel, progress).map_err(
-                |reason| match reason {
-                    "cancelled" => "cancelled",
-                    "digest" => "[14] 载荷摘要不匹配",
-                    _ => "下载更新失败，请检查网络后重试",
-                },
-            )?;
         }
-        Ok((path, out))
+        let sources = if self.config.source.eq_ignore_ascii_case("CNB") {
+            [self.sources.cnb, self.sources.github]
+        } else {
+            [self.sources.github, self.sources.cnb]
+        };
+        let mut mismatch = false;
+        for source in sources {
+            check_cancel()?;
+            let url = Url::parse(&format!("{source}/{target}/{}", asset.asset))
+                .map_err(|_| "更新地址无效")?;
+            match download(
+                &self.client,
+                url,
+                asset,
+                &mut out,
+                self.cancel,
+                &mut progress,
+            ) {
+                Ok(()) => return Ok((path, out)),
+                Err("cancelled") => return Err("cancelled".into()),
+                Err("digest") => mismatch = true,
+                Err(_) => {}
+            }
+        }
+        Err(if mismatch {
+            "[14] 载荷摘要不匹配"
+        } else {
+            "下载更新失败，请检查网络后重试"
+        }
+        .into())
     }
 }
 
@@ -447,7 +507,7 @@ fn verified(file: &mut File, asset: &Asset) -> bool {
 }
 
 fn download(
-    client: &Client,
+    client: &Http,
     url: Url,
     asset: &Asset,
     out: &mut File,
@@ -456,11 +516,11 @@ fn download(
 ) -> Result<(), &'static str> {
     use std::io::{Seek, SeekFrom};
     let mut pos = out.seek(SeekFrom::End(0)).map_err(|_| "cache")?;
-    let mut req = client.get(url);
+    let mut req = client.client.get(url);
     if pos > 0 {
         req = req.header(RANGE, format!("bytes={pos}-"))
     }
-    let mut res = req.send().map_err(|_| "download_http")?;
+    let mut res = client.receive(async { req.send().await }, "download_http")?;
     match res.status() {
         StatusCode::OK => {
             out.set_len(0).map_err(|_| "cache")?;
@@ -475,20 +535,15 @@ fn download(
                 == Some(&format!("bytes {pos}-{}/{}", asset.size - 1, asset.size)) => {}
         _ => return Err("download_range"),
     }
-    let mut buf = vec![0; 256 << 10];
-    loop {
+    while let Some(buf) = client.receive(res.chunk(), "download_read")? {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled");
         }
-        let n = res.read(&mut buf).map_err(|_| "download_read")?;
-        if n == 0 {
-            break;
-        }
-        pos += n as u64;
+        pos += buf.len() as u64;
         if pos > asset.size {
             return Err("download_length");
         }
-        out.write_all(&buf[..n]).map_err(|_| "cache")?;
+        out.write_all(&buf).map_err(|_| "cache")?;
         progress(pos);
     }
     if pos != asset.size {
@@ -607,8 +662,8 @@ fn update(
         "stable"
     }
     .into();
-    let http = client(&config, true, sources)?;
-    let auth = client(&config, false, sources)?;
+    let http = client(&config, true, sources, cancel)?;
+    let auth = client(&config, false, sources, cancel)?;
     let mut mirror_enabled = config.source.eq_ignore_ascii_case("MirrorChyan");
     if mirror_enabled {
         let check = mirror_url(
@@ -624,21 +679,39 @@ fn update(
             mirror_enabled = false
         }
     }
-    let load = |source: &str| {
+    // 与主程序使用相同的官方源顺序。镜像同步延迟时也只接受已确认过的那份清单。
+    let origins = if config.source.eq_ignore_ascii_case("GitHub") {
+        [sources.github, sources.cnb]
+    } else {
+        [sources.cnb, sources.github]
+    };
+    let mut mismatch = false;
+    let mut confirmed = None;
+    for source in origins {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         let url = Url::parse(&format!(
             "{source}/{target}/AUTO-MAS-Update-Manifest-{target}-x64.json"
         ))
         .map_err(|_| "目标地址无效")?;
-        metadata(&http, url)
-    };
-    let json = if config.source.eq_ignore_ascii_case("CNB") {
-        load(sources.cnb).or_else(|_| load(sources.github))
-    } else {
-        load(sources.github)
+        if let Ok(bytes) = metadata(&http, url) {
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            if handoff::check_update_digest(&root, &digest).is_ok() {
+                confirmed = Some((bytes, digest));
+                break;
+            }
+            mismatch = true;
+        }
     }
-    .map_err(|_| "无法读取目标更新清单")?;
-    let digest = format!("{:x}", Sha256::digest(&json));
-    handoff::check_update_digest(&root, &digest)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    let (json, digest) = confirmed.ok_or(if mismatch {
+        "[14] 更新清单与已确认的目标不匹配"
+    } else {
+        "无法读取目标更新清单"
+    })?;
     let manifest: Manifest = serde_json::from_slice(&json).map_err(|_| "[14] 更新清单格式错误")?;
     manifest
         .validate(target)
