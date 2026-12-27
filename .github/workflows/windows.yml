@@ -12,10 +12,22 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Set independent updater version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid updater release tag' }
+          "AUTO_MAS_UPDATER_VERSION=$env:RELEASE_TAG" >> $env:GITHUB_ENV
+          "PE_VERSION=$($env:RELEASE_TAG.Substring(1))" >> $env:GITHUB_ENV
       - name: Test and build toolkit
         shell: pwsh
         run: |
@@ -27,11 +39,58 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload updater for signing
+        if: github.ref_type == 'tag'
+        id: unsigned
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: updater-unsigned
+          path: target/release/auto-mas-updater.exe
+          if-no-files-found: error
+      - name: Sign updater
+        if: github.ref_type == 'tag'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          github-token: ${{ github.token }}
+          organization-id: '787a1d5f-6177-4f30-9559-d2646473584a'
+          project-slug: AUTO_MAA
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: AUTO-MAS_Updater
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+          parameters: |
+            version: ${{ toJSON(env.PE_VERSION) }}
+      - name: Verify publisher and describe the signed bytes
+        if: github.ref_type == 'tag'
+        env:
+          CERTIFICATE: ${{ vars.RUNTIME_SIGNING_CERTIFICATE_THUMBPRINT }}
+        shell: pwsh
+        run: |
+          $binary = Get-Item -LiteralPath signed/auto-mas-updater.exe
+          $signature = Get-AuthenticodeSignature -LiteralPath $binary.FullName
+          if ($signature.Status -ne 'Valid' -or $env:CERTIFICATE -notmatch '^[0-9a-f]{40}$' -or
+              $signature.SignerCertificate.Thumbprint -ine $env:CERTIFICATE -or
+              $binary.VersionInfo.ProductVersion.TrimStart('v') -cne $env:AUTO_MAS_UPDATER_VERSION.TrimStart('v')) {
+            throw 'Unexpected updater version or signature'
+          }
+          Copy-Item -LiteralPath $binary.FullName -Destination target/release/auto-mas-updater.exe
       - name: Archive toolkit
         shell: pwsh
         run: |
           $archive = 'AUTO-MAS-Setup-Toolkit-windows-x64.zip'
-          $files = 'target/release/mas-pack.exe', 'target/release/auto-mas-setup.exe', 'LICENSE', 'README.md'
+          Copy-Item -LiteralPath target/release/auto-mas-updater.exe -Destination .
+          $binary = Get-Item -LiteralPath auto-mas-updater.exe
+          $sha = (Get-FileHash -LiteralPath $binary.FullName).Hash.ToLowerInvariant()
+          @{
+            updaterVersion = 'v' + $binary.VersionInfo.ProductVersion.TrimStart('v')
+            asset = $binary.Name
+            sha256 = $sha
+            size = $binary.Length
+          } | ConvertTo-Json | Set-Content -LiteralPath updater.json -Encoding utf8NoBOM
+          $files = 'target/release/mas-pack.exe', 'target/release/auto-mas-setup.exe', 'auto-mas-updater.exe', 'LICENSE', 'README.md'
           Compress-Archive -LiteralPath $files -DestinationPath $archive
           # Release consumers expect the same files at the root of a single ZIP.
           $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $archive).Path)
@@ -47,13 +106,15 @@ jobs:
             }
           } finally { $zip.Dispose() }
           $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath 'SHA256SUMS.txt' -Value "$hash  $archive" -Encoding ascii
+          Set-Content -LiteralPath 'SHA256SUMS.txt' -Value @("$hash  $archive", "$sha  auto-mas-updater.exe", "$((Get-FileHash updater.json).Hash.ToLowerInvariant())  updater.json") -Encoding ascii
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: AUTO-MAS-Setup-Toolkit-windows-x64
           path: |
             AUTO-MAS-Setup-Toolkit-windows-x64.zip
             SHA256SUMS.txt
+            updater.json
+            auto-mas-updater.exe
           if-no-files-found: error
 
   release:
@@ -74,4 +135,4 @@ jobs:
           sha256sum --check SHA256SUMS.txt
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "AUTO-MAS Setup Toolkit $TAG" -- "$TAG" \
-            AUTO-MAS-Setup-Toolkit-windows-x64.zip SHA256SUMS.txt
+            AUTO-MAS-Setup-Toolkit-windows-x64.zip SHA256SUMS.txt updater.json auto-mas-updater.exe

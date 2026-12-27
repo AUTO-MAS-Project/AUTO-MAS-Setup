@@ -8,3 +8,8 @@ pub mod windows_ops;
 pub mod webview_ui;
 
 pub const LICENSE_TEXT: &str = include_str!("../LICENSE");
+pub mod application;
+pub mod package;
+pub mod preflight;
+mod stage;
+pub mod updater;

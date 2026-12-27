@@ -88,13 +88,30 @@ pub fn check_operation(
     Ok(())
 }
 
+pub(crate) fn check_update_digest(root: &Path, digest: &str) -> Result<(), String> {
+    let record = active(root)?;
+    if record["candidate"]["updateManifestSha256"] != format!("sha256:{digest}") {
+        return Err("[14] 更新清单与已确认的目标不匹配".into());
+    }
+    Ok(())
+}
+
 pub fn check_release(
     stage: &Path,
     target: &str,
     operation: Option<&str>,
     root: &Path,
+    retained: &[&crate::package::Entry],
 ) -> Result<Option<String>, String> {
-    let path = stage.join("resources/preset/release.json");
+    // 只允许从本次清单明确跳同的路径读取，不能误用上一版遗留的文件。
+    let resolve = |name: &str| {
+        if retained.iter().any(|e| e.path == name) {
+            root.join(name)
+        } else {
+            stage.join(name)
+        }
+    };
+    let path = resolve("resources/preset/release.json");
     if !path.try_exists().map_err(|e| e.to_string())? && operation.is_none() {
         // 兼容不启用 T12 的开发构建。显式交接绝不能回退到这条路径。
         return Ok(None);
@@ -139,7 +156,7 @@ pub fn check_release(
             .and_then(|value| value.as_str())
             .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| format!("发行清单缺少有效的 SHA-256: {name}"))?;
-        if expected != sha(&stage.join(name))? {
+        if expected != sha(&resolve(name))? {
             return Err(format!("发行文件校验失败: {name}"));
         }
     }

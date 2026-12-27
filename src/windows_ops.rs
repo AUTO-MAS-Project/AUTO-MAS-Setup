@@ -332,20 +332,29 @@ mod imp {
         None
     }
 
-    fn process_image(pid: u32) -> windows::core::Result<String> {
+    fn process_image(pid: u32) -> windows::core::Result<Option<String>> {
         unsafe {
             let process = SingleInstanceGuard {
                 handle: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?,
             };
             let mut buf = vec![0u16; 32768];
             let mut len = buf.len() as u32;
-            QueryFullProcessImageNameW(
+            if let Err(error) = QueryFullProcessImageNameW(
                 process.handle,
                 PROCESS_NAME_WIN32,
                 PWSTR(buf.as_mut_ptr()),
                 &mut len,
-            )?;
-            Ok(String::from_utf16_lossy(&buf[..len as usize]))
+            ) {
+                // 快照中的 uv 可能在打开句柄后退出，退出后的进程没有可查询的映像。
+                let mut status = 0;
+                if GetExitCodeProcess(process.handle, &mut status).is_ok()
+                    && status != windows::Win32::Foundation::STILL_ACTIVE.0 as u32
+                {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            Ok(Some(String::from_utf16_lossy(&buf[..len as usize])))
         }
     }
 
@@ -389,18 +398,13 @@ mod imp {
         }
         for name in ["auto-mas.exe", "auto-mas-runtime.exe"] {
             assert!(belongs_to_installation(prefix, name, Err(&denied)).is_err());
-            assert!(!belongs_to_installation(
-                prefix,
-                name,
-                Ok(&format!(r"C:\mas-other\{name}"))
-            )
-            .unwrap());
-            assert!(belongs_to_installation(
-                prefix,
-                name,
-                Ok(&format!(r"\\?\C:\MAS\{name}"))
-            )
-            .unwrap());
+            assert!(
+                !belongs_to_installation(prefix, name, Ok(&format!(r"C:\mas-other\{name}")))
+                    .unwrap()
+            );
+            assert!(
+                belongs_to_installation(prefix, name, Ok(&format!(r"\\?\C:\MAS\{name}"))).unwrap()
+            );
         }
     }
 
@@ -425,11 +429,17 @@ mod imp {
                 let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
                 if matches!(
                     name.as_str(),
-                    "auto-mas.exe" | "auto-mas-runtime.exe" | "python.exe" | "pythonw.exe" | "uv.exe"
+                    "auto-mas.exe"
+                        | "auto-mas-runtime.exe"
+                        | "python.exe"
+                        | "pythonw.exe"
+                        | "uv.exe"
                 ) {
-                    let image = process_image(entry.th32ProcessID);
-                    if belongs_to_installation(prefix, &name, image.as_deref())? {
-                        return Ok(true);
+                    let image = process_image(entry.th32ProcessID).transpose();
+                    if let Some(image) = image.as_ref() {
+                        if belongs_to_installation(prefix, &name, image.as_deref())? {
+                            return Ok(true);
+                        }
                     }
                 }
                 if let Err(e) = Process32NextW(snapshot.handle, &mut entry) {
@@ -1177,6 +1187,20 @@ try {{
         Ok(())
     }
 
+    pub fn open_security_settings() {
+        // 系统负责展示风险并由用户确认，安装程序不直接修改安全策略。
+        unsafe {
+            let _ = ShellExecuteW(
+                HWND::default(),
+                &HSTRING::from("open"),
+                &HSTRING::from("windowsdefender://threatsettings/"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
     pub fn show_message_box(title: &str, text: &str, is_error: bool) {
         unsafe {
             let flags = if is_error {
@@ -1305,7 +1329,7 @@ fn launch_after_install(path: &Path, cli: &CliOptions) -> u8 {
             "operationId": id, "stage": "launch", "success": false, "reason": reason
         });
         let result = root.join(format!(".auto-mas-install-{id}.json"));
-        if let Err(err) = fs::write(result, record.to_string()) {
+        if let Err(err) = crate::engine::atomic_record(&result, record.to_string().as_bytes()) {
             message.push_str(&format!("\n无法保存启动失败记录：{err}"));
         }
     }

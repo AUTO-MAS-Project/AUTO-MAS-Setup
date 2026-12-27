@@ -1,6 +1,10 @@
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -8,11 +12,12 @@ use sha2::{Digest, Sha256};
 use crate::cli::InstallMode;
 
 pub const FOOTER_MAGIC: &[u8; 8] = b"AMASPK01";
+pub const INDEX_MAGIC: &[u8; 8] = b"AMASPK02";
 pub const FOOTER_SIZE: usize = 64;
 pub const FILE_OVERHEAD_BYTES: u64 = 450 * 1024;
 
 /// Preserved user/runtime directories skipped when scanning a live app folder as a source
-/// and protected during overwrite upgrades unless explicitly present in the payload.
+/// and protected during overwrite upgrades.
 pub const PRESERVED_USER_DIRS: &[&str] = &[
     "config",
     "data",
@@ -35,132 +40,19 @@ pub struct PayloadManifest {
     pub total_bytes: u64,
     pub weighted_total_bytes: u64,
     pub payload_sha256: String,
-    /// Relative paths to remove during incremental updates (reserved for future delta packs).
+    /// Relative paths to remove during incremental updates.
     #[serde(default)]
     pub delete_files: Vec<String>,
+    #[serde(flatten)]
+    pub index: crate::package::Index,
 }
 
 #[derive(Debug, Clone)]
 pub struct EmbeddedPayload {
+    pub indexed: bool,
     pub payload_offset: u64,
     pub payload_len: u64,
     pub manifest: PayloadManifest,
-}
-
-#[derive(Debug, Clone)]
-struct SourceEntry {
-    rel_path: String,
-    abs_path: PathBuf,
-    size: u64,
-}
-
-/// Collect and balance source files so progress advances smoothly across small & large files.
-fn collect_balanced_entries(source_dir: &Path) -> io::Result<Vec<SourceEntry>> {
-    let mut all = Vec::new();
-    collect_recursive(source_dir, source_dir, &mut all)?;
-    all.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-
-    let mut early = Vec::new();
-    let mut root_files = Vec::new();
-    let mut small_files = Vec::new();
-
-    for item in all {
-        let lower = item.rel_path.to_ascii_lowercase();
-        if lower.starts_with("locales/") || lower.starts_with("resources/") {
-            early.push(item);
-        } else if !item.rel_path.contains('/') {
-            root_files.push(item);
-        } else {
-            small_files.push(item);
-        }
-    }
-
-    if root_files.is_empty() || small_files.is_empty() {
-        let mut combined = Vec::with_capacity(early.len() + root_files.len() + small_files.len());
-        combined.extend(early);
-        combined.extend(root_files);
-        combined.extend(small_files);
-        return Ok(combined);
-    }
-
-    // Interleave large root binaries evenly across nested small files to avoid tail speed bursts.
-    let mut interleaved = Vec::with_capacity(early.len() + root_files.len() + small_files.len());
-    interleaved.extend(early);
-    let stride = (small_files.len() / root_files.len()).max(1);
-    let mut root_iter = root_files.into_iter();
-    for (idx, item) in small_files.into_iter().enumerate() {
-        if idx % stride == 0 {
-            if let Some(root_item) = root_iter.next() {
-                interleaved.push(root_item);
-            }
-        }
-        interleaved.push(item);
-    }
-    interleaved.extend(root_iter);
-    Ok(interleaved)
-}
-
-fn collect_recursive(root: &Path, dir: &Path, out: &mut Vec<SourceEntry>) -> io::Result<()> {
-    for entry_res in fs::read_dir(dir)? {
-        let entry = entry_res?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(root)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if crate::engine::protected_path(rel) {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_recursive(root, &path, out)?;
-        } else if meta.is_file() {
-            out.push(SourceEntry {
-                rel_path: rel_str,
-                abs_path: path,
-                size: meta.len(),
-            });
-        }
-    }
-    Ok(())
-}
-
-struct HashingWriter<W: Write> {
-    inner: W,
-    hasher: Sha256,
-    written: u64,
-}
-
-impl<W: Write> HashingWriter<W> {
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
-            written: 0,
-        }
-    }
-
-    fn finish(self) -> (W, String, u64) {
-        let digest = self.hasher.finalize();
-        let hex = bytes_to_hex(&digest);
-        (self.inner, hex, self.written)
-    }
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.written += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -172,7 +64,6 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Pack stub executable + zstd-compressed tar payload + JSON manifest + 64-byte footer.
 pub fn pack_installer_executable(
     stub_path: &Path,
     source_dir: &Path,
@@ -182,78 +73,16 @@ pub fn pack_installer_executable(
     delete_files: Vec<String>,
     zstd_level: i32,
 ) -> io::Result<PayloadManifest> {
-    let entries = collect_balanced_entries(source_dir)?;
-    if entries.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "source directory contains no installable files",
-        ));
-    }
-
-    let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
-    let file_count = entries.len() as u64;
-    let weighted_total_bytes = total_bytes + file_count * FILE_OVERHEAD_BYTES;
-
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    let out_file = File::create(output_path)?;
-    let mut writer = BufWriter::new(out_file);
-
-    // 1. Copy stub PE bytes verbatim
-    let mut stub_file = File::open(stub_path)?;
-    let payload_offset = io::copy(&mut stub_file, &mut writer)?;
-    writer.flush()?;
-
-    // 2. Stream tar -> zstd -> HashingWriter directly into the output executable
-    let hashing = HashingWriter::new(writer);
-    let zstd_encoder = zstd::stream::write::Encoder::new(hashing, zstd_level)?;
-    let mut tar_builder = tar::Builder::new(zstd_encoder);
-
-    for item in &entries {
-        let mut src = File::open(&item.abs_path)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_size(item.size);
-        header.set_mode(0o644);
-        header.set_cksum();
-        tar_builder.append_data(&mut header, &item.rel_path, &mut src)?;
-    }
-
-    let zstd_encoder = tar_builder.into_inner()?;
-    let hashing = zstd_encoder.finish()?;
-    let (mut writer, payload_sha256, payload_len) = hashing.finish();
-
-    // 3. Write JSON manifest
-    let manifest = PayloadManifest {
-        version: version.to_string(),
-        install_mode,
-        file_count,
-        total_bytes,
-        weighted_total_bytes,
-        payload_sha256,
+    crate::package::pack(&crate::package::PackOptions {
+        stub: Some(stub_path.to_owned()),
+        source: source_dir.to_owned(),
+        output: output_path.to_owned(),
+        version: version.to_owned(),
+        mode: install_mode,
         delete_files,
-    };
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let manifest_offset = payload_offset + payload_len;
-    let manifest_len = manifest_bytes.len() as u64;
-    writer.write_all(&manifest_bytes)?;
-
-    // 4. Write fixed 64-byte footer
-    let mut footer = [0u8; FOOTER_SIZE];
-    footer[0..8].copy_from_slice(FOOTER_MAGIC);
-    footer[8..16].copy_from_slice(&payload_offset.to_le_bytes());
-    footer[16..24].copy_from_slice(&payload_len.to_le_bytes());
-    footer[24..32].copy_from_slice(&manifest_offset.to_le_bytes());
-    footer[32..40].copy_from_slice(&manifest_len.to_le_bytes());
-    // Bytes 40..64 reserved (zeros)
-    writer.write_all(&footer)?;
-    writer.flush()?;
-
-    Ok(manifest)
+        level: zstd_level,
+        ..Default::default()
+    })
 }
 
 /// Inspect the PE Security Directory (`IMAGE_DIRECTORY_ENTRY_SECURITY`) to determine the exact
@@ -299,7 +128,8 @@ fn pe_payload_end_before_authenticode(file: &mut File, file_len: u64) -> io::Res
     file.seek(SeekFrom::Start(sec_dir_offset))?;
     let mut sec_dir = [0u8; 8];
     file.read_exact(&mut sec_dir)?;
-    let cert_file_offset = u32::from_le_bytes([sec_dir[0], sec_dir[1], sec_dir[2], sec_dir[3]]) as u64;
+    let cert_file_offset =
+        u32::from_le_bytes([sec_dir[0], sec_dir[1], sec_dir[2], sec_dir[3]]) as u64;
     let cert_size = u32::from_le_bytes([sec_dir[4], sec_dir[5], sec_dir[6], sec_dir[7]]) as u64;
 
     if cert_file_offset > 0 && cert_size > 0 && cert_file_offset <= file_len {
@@ -329,7 +159,8 @@ pub fn read_embedded_payload(exe_path: &Path) -> io::Result<EmbeddedPayload> {
         file.seek(SeekFrom::Start(footer_start))?;
         let mut footer = [0u8; FOOTER_SIZE];
         file.read_exact(&mut footer)?;
-        if &footer[0..8] != FOOTER_MAGIC {
+        let indexed = &footer[0..8] == INDEX_MAGIC;
+        if !indexed && &footer[0..8] != FOOTER_MAGIC {
             continue;
         }
         let payload_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
@@ -351,10 +182,27 @@ pub fn read_embedded_payload(exe_path: &Path) -> io::Result<EmbeddedPayload> {
         file.seek(SeekFrom::Start(manifest_offset))?;
         let mut manifest_bytes = vec![0u8; manifest_len as usize];
         file.read_exact(&mut manifest_bytes)?;
+        if indexed {
+            if Sha256::digest(&manifest_bytes)[..24] != footer[40..] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "安装包索引摘要校验失败",
+                ));
+            }
+            let mut decoder = zstd::Decoder::new(&manifest_bytes[..])?;
+            decoder.window_log_max(26)?;
+            manifest_bytes = crate::package::bounded_read(decoder, 64 * 1024 * 1024)?;
+        }
         let manifest: PayloadManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
+        if indexed {
+            manifest
+                .index
+                .validate(&manifest, payload_len, payload_offset != 0)?;
+        }
         return Ok(EmbeddedPayload {
+            indexed,
             payload_offset,
             payload_len,
             manifest,
@@ -376,11 +224,15 @@ pub struct VerifiedPayloadReader {
 
 impl VerifiedPayloadReader {
     pub fn open(exe_path: &Path, embedded: &EmbeddedPayload) -> io::Result<Self> {
+        Self::range(exe_path, embedded.payload_offset, embedded.payload_len)
+    }
+
+    pub(crate) fn range(exe_path: &Path, offset: u64, len: u64) -> io::Result<Self> {
         let mut file = File::open(exe_path)?;
-        file.seek(SeekFrom::Start(embedded.payload_offset))?;
+        file.seek(SeekFrom::Start(offset))?;
         Ok(Self {
             reader: BufReader::with_capacity(256 * 1024, file),
-            remaining: embedded.payload_len,
+            remaining: len,
             hasher: Sha256::new(),
         })
     }
@@ -395,7 +247,7 @@ impl VerifiedPayloadReader {
             }
         }
         let actual = bytes_to_hex(&self.hasher.finalize());
-        if !actual.eq_ignore_ascii_case(expected_sha256) {
+        if self.remaining != 0 || !actual.eq_ignore_ascii_case(expected_sha256) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("payload checksum mismatch: expected {expected_sha256}, got {actual}"),
@@ -501,7 +353,9 @@ mod tests {
 
         // 3. Streaming SHA-256 verification succeeds on signed exe
         let reader = VerifiedPayloadReader::open(&out, &signed).unwrap();
-        reader.finish_and_verify(&signed.manifest.payload_sha256).unwrap();
+        reader
+            .finish_and_verify(&signed.manifest.payload_sha256)
+            .unwrap();
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -536,7 +390,9 @@ mod tests {
 
         let embedded = read_embedded_payload(&out).unwrap();
         let reader = VerifiedPayloadReader::open(&out, &embedded).unwrap();
-        assert!(reader.finish_and_verify(&embedded.manifest.payload_sha256).is_err());
+        assert!(reader
+            .finish_and_verify(&embedded.manifest.payload_sha256)
+            .is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

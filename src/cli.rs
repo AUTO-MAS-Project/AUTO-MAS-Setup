@@ -32,6 +32,10 @@ impl Language {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliOptions {
+    pub update: bool,
+    pub target: Option<String>,
+    pub repair: bool,
+    pub portable: Option<PathBuf>,
     pub silent: bool,
     pub very_silent: bool,
     pub no_cancel: bool,
@@ -52,6 +56,10 @@ pub struct CliOptions {
 impl Default for CliOptions {
     fn default() -> Self {
         Self {
+            update: false,
+            target: None,
+            repair: false,
+            portable: None,
             silent: false,
             very_silent: false,
             no_cancel: false,
@@ -89,6 +97,17 @@ impl CliOptions {
 
             if upper == "SP-" || upper == "SP" {
                 continue;
+            } else if upper == "UPDATE" {
+                opts.update = true;
+                opts.silent = true;
+                opts.wait_for_exit = true;
+            } else if upper == "REPAIR" {
+                opts.repair = true;
+            } else if let Some(val) = strip_prefix_ignore_ascii_case(normalized, "TARGET=") {
+                opts.target = Some(val.to_string());
+            } else if let Some(val) = strip_prefix_ignore_ascii_case(normalized, "IMPORT_PORTABLE=")
+            {
+                opts.portable = Some(PathBuf::from(val.trim_matches('"')));
             } else if upper == "SILENT" {
                 opts.silent = true;
             } else if upper == "VERYSILENT" {
@@ -154,6 +173,26 @@ impl CliOptions {
                 "invalid"
             };
             parts.push(format!("/OPERATION_ID={safe}"));
+        }
+        if self.update {
+            parts.push("/UPDATE".into());
+            if let Some(v) = self
+                .target
+                .as_deref()
+                .filter(|v| semver::Version::parse(v.trim_start_matches('v')).is_ok())
+            {
+                parts.push(format!("/TARGET={v}"));
+            }
+        }
+        if self.repair {
+            parts.push("/REPAIR".into())
+        }
+        if let Some(path) = &self.portable {
+            let path = path.to_string_lossy().replace('"', "");
+            parts.push(format!(
+                r#""/IMPORT_PORTABLE={}""#,
+                path.trim_end_matches(['\\', '/'])
+            ));
         }
         if self.very_silent {
             parts.push("/VERYSILENT".to_string());

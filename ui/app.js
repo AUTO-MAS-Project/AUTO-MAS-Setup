@@ -460,6 +460,17 @@ function renderUI() {
   }
   $('space-hint').textContent =
     state.payloadBytes > 0 ? dict.spaceHint(state.payloadBytes, state.fileCount) : ''
+  $('path-warning').textContent = state.warning || ''
+  $('path-warning').classList.toggle('hidden', !state.warning)
+  $('portable-row').classList.toggle('hidden', state.existingInstallDetected)
+  $('chk-portable').checked = Boolean(state.portable)
+  const english = state.lang === 'en'
+  $('lbl-portable').textContent = state.portable
+    ? (english ? 'Import from ' : '导入自 ') + state.portable
+    : (english ? 'Import data and plugins from an extracted portable ZIP…' : '从已解压的便携版 ZIP 目录导入配置、数据及插件…')
+  $('lbl-portable').title = state.portable || ''
+  $('security-options').classList.toggle('hidden', !state.elevated)
+  $('security-options').textContent = english ? 'Manage exclusions in Windows Security…' : '在 Windows 安全中心管理排除项…'
   $('lbl-tasks').textContent = dict.lblTasks
   $('lbl-desktop').textContent = dict.desktopIcon
   $('lbl-startmenu').textContent = dict.startMenu
@@ -555,6 +566,7 @@ function startInstall() {
 
   const sent = postToHost({
     cmd: 'startInstall',
+    portable: state.existingInstallDetected ? null : state.portable,
     installDir: state.installDir.trim(),
     createDesktopIcon: state.createDesktopIcon,
     createStartMenu: state.createStartMenu,
@@ -603,7 +615,15 @@ function runBrowserPreviewSimulation() {
 // Host -> WebView event receiver
 window.__masInstallerReceive = function handleHostMessage(msg) {
   if (!msg || typeof msg !== 'object') return
+  if (msg.type === 'portableSelected') {
+    state.portable = msg.path
+    renderUI()
+    return
+  }
+  if (['init', 'dirSelected', 'dirProbed'].includes(msg.type)) state.warning = msg.warning
   if (msg.type === 'init') {
+    state.elevated = msg.elevated
+    state.portable = msg.portable
     state.lang = msg.lang === 'en' ? 'en' : 'zh'
     state.version = msg.version || 'v0.0.0'
     state.licenseText = msg.licenseText || DEFAULT_LICENSE_SUMMARY
@@ -719,6 +739,16 @@ window.__masInstallerReceive = function handleHostMessage(msg) {
 }
 
 // Wire DOM events
+$('chk-portable').addEventListener('change', e => {
+  if (e.target.checked) {
+    e.target.checked = false
+    postToHost({ cmd: 'pickPortable' })
+  } else {
+    state.portable = null
+    renderUI()
+  }
+})
+$('security-options').addEventListener('click', () => postToHost({ cmd: 'openSecurity' }))
 $('chk-license').addEventListener('change', () => renderFooter())
 $('input-install-dir').addEventListener('input', e => {
   state.installDir = e.target.value
