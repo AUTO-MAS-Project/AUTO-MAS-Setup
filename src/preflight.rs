@@ -204,7 +204,11 @@ pub(crate) fn import(
             }
         } else if meta.is_file() {
             stage::plain_target(&dst, &rel).map_err(|e| e.to_string())?;
-            fs::copy(&file, stage.join(&rel)).map_err(|e| format!("导入便携版数据失败: {e}"))?;
+            // 复制内容，保留源文件属性。新配置应能正常保存，卸载也无需修改原便携目录。
+            let mut source = fs::File::open(&file).map_err(|e| e.to_string())?;
+            let mut copy = fs::File::create_new(stage.join(&rel)).map_err(|e| e.to_string())?;
+            std::io::copy(&mut source, &mut copy)
+                .map_err(|e| format!("导入便携版数据失败: {e}"))?;
             paths.push(rel);
         }
     }

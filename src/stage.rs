@@ -386,6 +386,12 @@ pub(crate) fn stage<'a>(
         Ok(())
     };
     if let Some(&first) = jobs.first() {
+        // 完成跳同扫描后即报告已复用字节，避免首个分块尚未完成时进度停在准备阶段。
+        progress(
+            bytes.load(Ordering::Relaxed),
+            files.load(Ordering::Relaxed),
+            &todo[first][0].path,
+        );
         active.store(first, Ordering::Relaxed);
         let status = std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();

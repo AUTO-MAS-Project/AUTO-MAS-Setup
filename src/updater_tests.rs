@@ -28,8 +28,11 @@ fn source(dir: &Path, target: &str, exe: &[u8]) {
 
 #[test]
 fn dictionary_delta_and_resumed_full_repair_keep_the_handoff_read_only() {
-    for drift in [false, true] {
-        let temp = std::env::temp_dir().join(format!("mas-ota-{}-{drift}", std::process::id()));
+    for (drift, remove_runtime) in [(false, false), (true, false), (true, true)] {
+        let temp = std::env::temp_dir().join(format!(
+            "mas-ota-{}-{drift}-{remove_runtime}",
+            std::process::id()
+        ));
         fs::create_dir(&temp).unwrap();
         let root = temp.join("app");
         let old = temp.join("old");
@@ -43,7 +46,7 @@ fn dictionary_delta_and_resumed_full_repair_keep_the_handoff_read_only() {
         }
         exe[100] ^= 1;
         source(&new, "v2.0.0", &exe);
-        if drift {
+        if drift && !remove_runtime {
             fs::write(root.join("AUTO-MAS.exe"), b"damaged").unwrap()
         }
         let full = temp.join("full.maspkg");
@@ -190,13 +193,27 @@ fn dictionary_delta_and_resumed_full_repair_keep_the_handoff_read_only() {
             "/SILENT",
         ]);
         let mut last = 0.0;
+        let mut removed = false;
         let result = update(
             &updater,
             &cli,
             &req,
             &AtomicBool::new(false),
             |e| {
-                if let InstallEvent::Progress { percent, .. } = e {
+                if let InstallEvent::Progress {
+                    percent,
+                    install_mode,
+                    ..
+                } = e
+                {
+                    if remove_runtime
+                        && !removed
+                        && install_mode == InstallMode::Incremental
+                        && (47.75..93.4).contains(&percent)
+                    {
+                        fs::remove_file(root.join("resources/auto-mas-runtime.exe")).unwrap();
+                        removed = true;
+                    }
                     assert!(percent >= last);
                     last = percent
                 }
@@ -229,6 +246,11 @@ fn dictionary_delta_and_resumed_full_repair_keep_the_handoff_read_only() {
             assert!(!root.join("obsolete.dll").exists());
             assert_eq!(result.install_mode, InstallMode::Incremental);
         }
+        assert_eq!(removed, remove_runtime);
+        assert_eq!(
+            fs::read(root.join("resources/auto-mas-runtime.exe")).unwrap(),
+            b"runtime"
+        );
         assert_eq!(last, 100.0);
         assert_eq!(fs::read(root.join("AUTO-MAS.exe")).unwrap(), exe);
         assert_eq!(fs::read_to_string(record).unwrap(), original);

@@ -150,7 +150,11 @@ fn repair_skips_intact_chunks_and_preserves_imported_data_and_bootstrap() {
     fs::create_dir_all(old.join("config")).unwrap();
     fs::create_dir_all(cache.join("wheels")).unwrap();
     fs::write(old.join("AUTO-MAS.exe"), b"old").unwrap();
-    fs::write(old.join("config/profile"), b"user").unwrap();
+    let original = old.join("config/profile");
+    fs::write(&original, b"user").unwrap();
+    let mut readonly = original.metadata().unwrap().permissions();
+    readonly.set_readonly(true);
+    fs::set_permissions(&original, readonly).unwrap();
     fs::write(cache.join("wheels/test.whl"), b"offline").unwrap();
     fs::write(src.join("AUTO-MAS.exe"), vec![3u8; 2 << 20]).unwrap();
     fs::write(src.join("resource.bin"), b"new").unwrap();
@@ -209,6 +213,13 @@ fn repair_skips_intact_chunks_and_preserves_imported_data_and_bootstrap() {
     assert_eq!(result.unwrap_err(), "cancelled");
     assert!(!target.join("config").exists());
     apply(&import).unwrap();
+    assert!(original.metadata().unwrap().permissions().readonly());
+    assert!(!target
+        .join("config/profile")
+        .metadata()
+        .unwrap()
+        .permissions()
+        .readonly());
     assert!(!target.join("runtime-state").exists());
     assert!(target.join("runtime/bootstrap-cache/.ready").is_file());
     let wheel = target.join("runtime/bootstrap-cache/wheels/test.whl");

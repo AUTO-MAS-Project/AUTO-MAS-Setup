@@ -111,12 +111,21 @@ pub fn check_release(
             stage.join(name)
         }
     };
-    let path = resolve("resources/preset/release.json");
+    // 只有跳同的文件在暂存期间损坏才属于本地基线漂移。交接身份、版本不匹配仍须立即停止。
+    let file_error = |name: &str, message: String| {
+        if retained.iter().any(|e| e.path == name) {
+            format!("[11] 基线文件已改变: {name}")
+        } else {
+            message
+        }
+    };
+    let release = "resources/preset/release.json";
+    let path = resolve(release);
     if !path.try_exists().map_err(|e| e.to_string())? && operation.is_none() {
         // 兼容不启用 T12 的开发构建。显式交接绝不能回退到这条路径。
         return Ok(None);
     }
-    let manifest = read_json(&path)?;
+    let manifest = read_json(&path).map_err(|e| file_error(release, e))?;
     if manifest["schemaVersion"] != 1
         || manifest["appVersion"] != target
         || manifest["sdkVersion"]
@@ -156,11 +165,11 @@ pub fn check_release(
             .and_then(|value| value.as_str())
             .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| format!("发行清单缺少有效的 SHA-256: {name}"))?;
-        if expected != sha(&resolve(name))? {
-            return Err(format!("发行文件校验失败: {name}"));
+        if expected != sha(&resolve(name)).map_err(|e| file_error(name, e))? {
+            return Err(file_error(name, format!("发行文件校验失败: {name}")));
         }
     }
-    sha(&path).map(Some)
+    sha(&path).map(Some).map_err(|e| file_error(release, e))
 }
 
 #[cfg(test)]
