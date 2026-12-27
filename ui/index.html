@@ -85,11 +85,16 @@
               <button id="btn-browse" type="button" class="btn">浏览…</button>
             </div>
             <span id="space-hint" class="space-hint"></span>
+            <span id="path-warning" class="path-warning hidden"></span>
           </div>
 
           <div class="option-block">
             <span id="lbl-tasks" class="option-label">附加任务</span>
             <div class="task-list">
+              <label class="check-row" id="portable-row">
+                <input id="chk-portable" type="checkbox" />
+                <span id="lbl-portable"></span>
+              </label>
               <label class="check-row">
                 <input id="chk-desktop" type="checkbox" />
                 <span id="lbl-desktop">创建桌面快捷方式</span>
@@ -106,6 +111,7 @@
                 <input id="chk-launch" type="checkbox" checked />
                 <span id="lbl-launch">安装完成后立即启动 AUTO-MAS</span>
               </label>
+              <button id="security-options" class="btn hidden" type="button"></button>
             </div>
           </div>
         </section>

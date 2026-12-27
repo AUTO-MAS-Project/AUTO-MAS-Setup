@@ -1,78 +1,119 @@
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode};
 
-use auto_mas_installer::cli::InstallMode;
-use auto_mas_installer::pe_payload::pack_installer_executable;
+use auto_mas_installer::{
+    cli::InstallMode,
+    package::{self, PackOptions},
+    updater,
+};
 
 fn main() -> ExitCode {
-    let mut stub: Option<PathBuf> = None;
-    let mut source: Option<PathBuf> = None;
-    let mut output: Option<PathBuf> = None;
-    let mut version: Option<String> = None;
-    let mut mode = InstallMode::Full;
-    let mut zstd_level: i32 = 15;
-    let mut delete_files = Vec::<String>::new();
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("mas-pack: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut opt = PackOptions {
+        level: 15,
+        ..Default::default()
+    };
+    let (mut manifest, mut extract, mut full) = (None, None, None);
+    let mut deltas = Vec::new();
+    let mut minimum = None;
+    let mut rid = None;
+    let mut bundle_updater = true;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if arg == "--without-updater" {
+            bundle_updater = false;
+            continue;
+        }
+        let value = args.next().ok_or_else(|| format!("缺少参数值 {arg}"))?;
         match arg.as_str() {
-            "--stub" => stub = args.next().map(PathBuf::from),
-            "--source" => source = args.next().map(PathBuf::from),
-            "--output" => output = args.next().map(PathBuf::from),
-            "--version" => version = args.next(),
+            "--stub" => opt.stub = Some(value.into()),
+            "--updater" => opt.updater = Some(value.into()),
+            "--bundle-bootstrap" => opt.bootstrap = Some(value.into()),
+            "--source" => opt.source = value.into(),
+            "--output" => opt.output = value.into(),
+            "--version" => opt.version = value,
             "--mode" => {
-                if let Some(m) = args.next() {
-                    mode = match m.to_ascii_lowercase().as_str() {
-                        "incremental" => InstallMode::Incremental,
-                        _ => InstallMode::Full,
-                    };
+                opt.mode = match value.as_str() {
+                    "full" => InstallMode::Full,
+                    "incremental" => InstallMode::Incremental,
+                    _ => return Err("无效的打包模式".into()),
                 }
             }
-            "--zstd-level" => {
-                if let Some(v) = args.next() {
-                    if let Ok(lvl) = v.parse::<i32>() {
-                        zstd_level = lvl.clamp(1, 22);
-                    }
-                }
-            }
-            "--delete-file" => {
-                if let Some(rel) = args.next() {
-                    delete_files.push(rel);
-                }
-            }
-            other => {
-                eprintln!("Unknown argument: {other}");
-                return ExitCode::from(2);
-            }
+            "--zstd-level" => opt.level = value.parse::<i32>()?.clamp(1, 22),
+            "--delete-file" => opt.delete_files.push(value),
+            "--base" => opt.base = Some(value.into()),
+            "--base-version" => opt.base_version = Some(value),
+            "--patch-algo" if value == "zstd" => (),
+            "--diff-min-size" => opt.diff_min_size = Some(value.parse()?),
+            "--diff-max-ratio" => opt.diff_max_ratio = Some(value.parse()?),
+            "--extract" => extract = Some(PathBuf::from(value)),
+            "--update-manifest" => manifest = Some(PathBuf::from(value)),
+            "--full" => full = Some(PathBuf::from(value)),
+            "--delta" => deltas.push(PathBuf::from(value)),
+            "--min-updater-version" => minimum = Some(value),
+            "--mirror-rid" => rid = Some(value),
+            _ => return Err(format!("未知参数 {arg}").into()),
         }
     }
-
-    let (Some(stub), Some(source), Some(output), Some(version)) = (stub, source, output, version)
-    else {
-        eprintln!(
-            "Usage: mas-pack --stub <stub.exe> --source <win-unpacked> --output <AUTO-MAS-Setup.exe> --version <vX.Y.Z> [--mode full|incremental] [--zstd-level 15] [--delete-file <rel>]"
-        );
-        return ExitCode::from(2);
-    };
-
-    match pack_installer_executable(&stub, &source, &output, &version, mode, delete_files, zstd_level)
+    if let Some(input) = extract {
+        if opt.output.as_os_str().is_empty() {
+            return Err("需要 --output <新目录>".into());
+        }
+        package::extract_full(&input, &opt.output)?;
+        return Ok(());
+    }
+    if opt.version.is_empty() {
+        return Err("需要 --version vX.Y.Z".into());
+    }
+    if let Some(path) = manifest {
+        updater::write_manifest(
+            &path,
+            opt.version,
+            minimum.ok_or("需要 --min-updater-version")?,
+            &full.ok_or("需要 --full")?,
+            &deltas,
+            rid,
+        )?;
+        return Ok(());
+    }
+    if opt.source.as_os_str().is_empty() || opt.output.as_os_str().is_empty() {
+        return Err("需要 --source <目录> --output <安装包或 .maspkg>".into());
+    }
+    if !bundle_updater
+        && (opt.updater.is_some() || opt.stub.is_none() || opt.mode != InstallMode::Full)
     {
-        Ok(manifest) => {
-            let final_size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
-            println!(
-                "Packed {} ({:?}): {} files, {:.1} MB raw -> {:.1} MB single-file installer (sha256: {})",
-                output.display(),
-                manifest.install_mode,
-                manifest.file_count,
-                manifest.total_bytes as f64 / (1024.0 * 1024.0),
-                final_size as f64 / (1024.0 * 1024.0),
-                &manifest.payload_sha256[..16],
-            );
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("mas-pack failed: {err}");
-            ExitCode::from(1)
+        return Err("--without-updater 只适用于不带 --updater 的完整安装包".into());
+    }
+    if bundle_updater
+        && opt.mode == InstallMode::Full
+        && opt.base.is_none()
+        && opt.updater.is_none()
+    {
+        if let Some(stub) = &opt.stub {
+            let sibling = stub.with_file_name("auto-mas-updater.exe");
+            // 旧版调用方只有一个无载荷 stub，它同样含 /UPDATE 入口。
+            opt.updater = Some(if sibling.is_file() {
+                sibling
+            } else {
+                stub.clone()
+            });
         }
     }
+    let data = package::pack(&opt)?;
+    println!(
+        "Packed {} ({:?}), {} files, {} bytes",
+        opt.output.display(),
+        data.install_mode,
+        data.file_count,
+        opt.output.metadata()?.len()
+    );
+    Ok(())
 }

@@ -118,7 +118,10 @@ fn ensure_webview_cache_root(base: &Path) -> Result<PathBuf, String> {
     match is_plain_directory(base) {
         Ok(true) => {}
         Ok(false) => {
-            return Err(format!("基础目录不是普通目录或为重解析点: {}", base.display()));
+            return Err(format!(
+                "基础目录不是普通目录或为重解析点: {}",
+                base.display()
+            ));
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(base)
@@ -126,7 +129,10 @@ fn ensure_webview_cache_root(base: &Path) -> Result<PathBuf, String> {
             if !is_plain_directory(base)
                 .map_err(|e| format!("无法校验基础目录 {}: {e}", base.display()))?
             {
-                return Err(format!("基础目录不是普通目录或为重解析点: {}", base.display()));
+                return Err(format!(
+                    "基础目录不是普通目录或为重解析点: {}",
+                    base.display()
+                ));
             }
         }
         Err(err) => return Err(format!("无法访问基础目录 {}: {err}", base.display())),
@@ -313,7 +319,10 @@ fn create_session_dir(base: &Path, elevated: bool, pid: u32) -> Result<WebViewDa
             }
         }
     }
-    Err(format!("无法在 {} 中分配唯一 WebView2 数据目录", base.display()))
+    Err(format!(
+        "无法在 {} 中分配唯一 WebView2 数据目录",
+        base.display()
+    ))
 }
 
 fn prepare_webview_data_dir_from_candidates(
@@ -391,6 +400,8 @@ enum UserEvent {
 #[serde(tag = "cmd", rename_all = "camelCase")]
 enum HostCommand {
     Ready,
+    PickPortable,
+    OpenSecurity,
     #[serde(rename_all = "camelCase")]
     PickDir {
         #[allow(dead_code)]
@@ -406,6 +417,7 @@ enum HostCommand {
         create_desktop_icon: bool,
         create_start_menu: bool,
         launch_after_finish: bool,
+        portable: Option<PathBuf>,
         wait_for_exit: bool,
         install_mode: Option<InstallMode>,
     },
@@ -524,13 +536,29 @@ pub fn run_webview_ui(
             let Ok(cmd) = serde_json::from_str::<HostCommand>(request.body()) else {
                 return;
             };
+            let bytes=ipc_embedded.as_ref().map_or(0,|e|e.manifest.total_bytes);
+            let english=ipc_cli.language.as_code()=="en";
+            let warning=move |dir:&Path|crate::preflight::warnings(dir,bytes,english);
             match cmd {
+                HostCommand::PickPortable=>{
+                    let proxy=ipc_proxy.clone();
+                    std::thread::spawn(move||{
+                        if let Some(path)=windows_ops::pick_folder_dialog(){
+                            let _=proxy.send_event(UserEvent::SendToJs(json!({"type":"portableSelected","path":path}).to_string()));
+                        }
+                    });
+                }
+                HostCommand::OpenSecurity=>{
+                    if windows_ops::is_elevated(){
+                        windows_ops::open_security_settings();
+                    }
+                }
                 HostCommand::Ready => {
                     let existing = windows_ops::detect_existing_install(&ipc_initial_dir);
                     let version = ipc_embedded
                         .as_ref()
                         .map(|e| e.manifest.version.clone())
-                        .unwrap_or_else(|| "v0.0.0".to_string());
+                        .or_else(||ipc_cli.target.clone()).unwrap_or_else(|| "v0.0.0".to_string());
                     let payload_bytes = ipc_embedded
                         .as_ref()
                         .map(|e| e.manifest.total_bytes)
@@ -541,6 +569,9 @@ pub fn run_webview_ui(
                         .unwrap_or(0);
                     let init_payload = json!({
                         "type": "init",
+                        "warning": warning(&ipc_initial_dir),
+                        "elevated": windows_ops::is_elevated(),
+                        "portable": ipc_cli.portable,
                         "lang": ipc_cli.language.as_code(),
                         "version": version,
                         "licenseText": LICENSE_TEXT,
@@ -567,6 +598,7 @@ pub fn run_webview_ui(
                             let existing = windows_ops::detect_existing_install(&selected);
                             let msg = json!({
                                 "type": "dirSelected",
+                                "warning":warning(&selected),
                                 "path": selected.to_string_lossy(),
                                 "existingInstallDetected": existing,
                             });
@@ -578,6 +610,7 @@ pub fn run_webview_ui(
                     let existing = windows_ops::detect_existing_install(Path::new(&install_dir));
                     let msg = json!({
                         "type": "dirProbed",
+                        "warning":warning(Path::new(&install_dir)),
                         "existingInstallDetected": existing,
                     });
                     let _ = ipc_proxy.send_event(UserEvent::SendToJs(msg.to_string()));
@@ -587,6 +620,7 @@ pub fn run_webview_ui(
                     create_desktop_icon,
                     create_start_menu,
                     launch_after_finish,
+                    portable,
                     wait_for_exit,
                     install_mode,
                 } => {
@@ -604,8 +638,10 @@ pub fn run_webview_ui(
                                 return;
                             }
                         };
+                    let mut options=ipc_cli.clone();
+                    options.portable=portable;
                     if windows_ops::needs_elevation(&target_path) {
-                        let mut elevated_cli = ipc_cli.clone();
+                        let mut elevated_cli = options.clone();
                         elevated_cli.defer_launch_to_parent = true;
                         elevated_cli.skip_default_launch = !launch_after_finish;
                         elevated_cli.wait_for_exit = wait_for_exit;
@@ -622,18 +658,7 @@ pub fn run_webview_ui(
                         return;
                     }
 
-                    let Some(payload) = ipc_embedded.clone() else {
-                        let msg = json!({
-                            "type": "failed",
-                            "error": "安装包中未找到内嵌程序数据，请重新下载完整安装程序。",
-                        });
-                        let _ = ipc_proxy.send_event(UserEvent::OperationFinished {
-                            message: msg.to_string(),
-                            code: 1,
-                        });
-                        return;
-                    };
-
+                    let payload=ipc_embedded.clone();
                     ipc_cancel.store(false, Ordering::SeqCst);
                     let proxy2 = ipc_proxy.clone();
                     let exe2 = ipc_exe.clone();
@@ -653,7 +678,7 @@ pub fn run_webview_ui(
                             register_uninstall: true,
                             install_mode: chosen_mode,
                         };
-                        let res = engine::run_install(&exe2, &payload, &req, &cancel2, |ev| {
+                        let res = crate::updater::run(&exe2,payload.as_ref(),&options,&req,&cancel2,|ev| {
                             // Emit completion only once the worker has returned and published the launch path.
                             if matches!(ev, InstallEvent::Progress { .. }) {
                                 if let Ok(text) = serde_json::to_string(&ev) {
@@ -682,7 +707,7 @@ pub fn run_webview_ui(
                                 )
                             }
                             Err(err) if err == "cancelled" => (InstallEvent::Cancelled, 2),
-                            Err(err) => (InstallEvent::Failed { error: err }, 1),
+                            Err(err) => {let code=crate::preflight::failure(&err);(InstallEvent::Failed { error: err }, i32::from(code))},
                         };
                         let msg = serde_json::to_string(&event).unwrap_or_else(|_| {
                             r#"{"type":"failed","error":"Install failed"}"#.into()

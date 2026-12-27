@@ -11,6 +11,7 @@ use crate::cli::InstallMode;
 use crate::pe_payload::{
     EmbeddedPayload, VerifiedPayloadReader, FILE_OVERHEAD_BYTES, PRESERVED_USER_DIRS,
 };
+use crate::stage::{self, Selection};
 use crate::windows_ops;
 
 const CHUNK_SIZE: usize = 256 * 1024;
@@ -123,7 +124,24 @@ pub fn validate_relative_entry_path(rel: &Path) -> Result<PathBuf, String> {
         match comp {
             Component::Normal(part) => {
                 let s = part.to_string_lossy();
-                if s.is_empty() || s.contains('\0') || s.contains(':') {
+                let device = s
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_ascii_uppercase();
+                if s.is_empty()
+                    || s.ends_with(['.', ' '])
+                    || s.contains(['\0', ':', '\\', '/', '*', '?', '"', '<', '>', '|'])
+                    || matches!(
+                        device.as_str(),
+                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                    )
+                    || device
+                        .strip_prefix("COM")
+                        .or_else(|| device.strip_prefix("LPT"))
+                        .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+                {
                     return Err(format!("非法条目路径: {}", rel.display()));
                 }
                 clean.push(part);
@@ -140,6 +158,13 @@ pub fn validate_relative_entry_path(rel: &Path) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
+#[derive(Default)]
+pub(crate) struct InstallOptions<'a> {
+    pub repair: bool,
+    pub ota: Option<(&'a Path, &'a str, &'a File)>,
+    pub portable: Option<&'a Path>,
+}
+
 /// Execute installation (fresh install, in-place overwrite upgrade, or incremental update).
 pub fn run_install<F>(
     exe_path: &Path,
@@ -151,12 +176,31 @@ pub fn run_install<F>(
 where
     F: FnMut(InstallEvent),
 {
+    install(
+        exe_path,
+        embedded,
+        req,
+        cancel_flag,
+        on_event,
+        &InstallOptions::default(),
+    )
+}
+
+pub(crate) fn install(
+    exe_path: &Path,
+    embedded: &EmbeddedPayload,
+    req: &InstallRequest,
+    cancel_flag: &AtomicBool,
+    on_event: impl FnMut(InstallEvent),
+    options: &InstallOptions<'_>,
+) -> Result<InstallResult, String> {
     run_install_with_registration(
         exe_path,
         embedded,
         req,
         cancel_flag,
         on_event,
+        options,
         |dir, version, kb, machine| {
             if req.register_uninstall {
                 windows_ops::register_uninstall(dir, version, kb, machine)?;
@@ -172,6 +216,7 @@ fn run_install_with_registration<F, R>(
     req: &InstallRequest,
     cancel_flag: &AtomicBool,
     mut on_event: F,
+    options: &InstallOptions<'_>,
     register: R,
 ) -> Result<InstallResult, String>
 where
@@ -209,10 +254,40 @@ where
         return Err("cancelled".to_string());
     }
 
+    crate::preflight::space(&install_dir, total_bytes)?;
     fs::create_dir_all(&install_dir)
         .map_err(|e| format!("无法创建安装目录 {}: {e}", install_dir.display()))?;
 
-    let _install_lock = lock_install_directory(&install_dir)?;
+    require_plain_uninstall_root(&install_dir, false)?;
+    let _install_lock = if options.ota.is_none() {
+        let handoff = req.wait_for_exit
+            && req
+                .operation_id
+                .as_deref()
+                .is_some_and(crate::handoff::valid_id);
+        Some(if handoff {
+            wait_for_handoff_lock(&install_dir, cancel_flag)?
+        } else {
+            lock_install_directory(&install_dir)?
+        })
+    } else {
+        None
+    };
+    if options.repair
+        && (req.operation_id.is_some()
+            || install_mode != InstallMode::Full
+            || installed_version(&install_dir, false)?.as_deref()
+                != Some(&embedded.manifest.version))
+    {
+        return Err("修复需要与已装版本相同的完整安装包".into());
+    }
+    if let Some(base) = &embedded.manifest.index.base_version {
+        if installed_version(&install_dir, false)?.as_ref() != Some(base)
+            || install_mode != InstallMode::Incremental
+        {
+            return Err("[11] 增量基线版本不匹配".into());
+        }
+    }
 
     // The marker is written after staging and before replacing any target file. A
     // process termination leaves it behind, while a complete commit removes it and
@@ -235,16 +310,20 @@ where
 
     let target = &embedded.manifest.version;
     let verify_version = || {
+        if let Some((_, sha, _)) = options.ota {
+            crate::handoff::check_update_digest(&install_dir, sha)?;
+        }
         verify_installed_target(
             &install_dir,
-            exe_path,
+            options.ota.map_or(exe_path, |(exe, _, _)| exe),
             req.operation_id.as_deref(),
             target,
-            previous_marker
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .map(str::trim)
-                == Some(target.as_str()),
+            options.repair
+                || previous_marker
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(str::trim)
+                    == Some(target.as_str()),
             upgraded,
         )
     };
@@ -253,7 +332,6 @@ where
     let pid = std::process::id();
     let stage_dir = install_dir.join(format!(".mas-install-stage-{pid}"));
     let backup_dir = install_dir.join(format!(".mas-install-backup-{pid}"));
-    let _ = fs::remove_dir_all(&stage_dir);
     // A prior rollback can have left recoverable originals here (including PID reuse).
     if backup_dir.exists() {
         return Err(format!(
@@ -261,7 +339,7 @@ where
             backup_dir.display()
         ));
     }
-    fs::create_dir_all(&stage_dir).map_err(|e| format!("无法创建临时暂存目录: {e}"))?;
+    fs::create_dir(&stage_dir).map_err(|e| format!("无法创建临时暂存目录: {e}"))?;
 
     emit_progress(
         4.0,
@@ -277,100 +355,143 @@ where
         0,
     );
 
-    // Phase 1: Stream zstd + tar extraction into staging dir while computing payload SHA-256
+    // 新格式按需读取分块，旧包仍校验整条 tar.zst。
     let mut staged_rel_paths = Vec::<PathBuf>::new();
+    let mut retained = Vec::new();
+    let mut imported_start = None;
     let extract_res = (|| -> Result<(), String> {
-        let verified_reader = VerifiedPayloadReader::open(exe_path, embedded)
-            .map_err(|e| format!("无法读取内置安装包数据: {e}"))?;
-        let zstd_decoder = zstd::stream::read::Decoder::new(verified_reader)
-            .map_err(|e| format!("初始化解压器失败: {e}"))?;
-        let mut archive = tar::Archive::new(zstd_decoder);
-
         let started = Instant::now();
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
         let mut bytes_written = 0u64;
-        let mut weighted_written = 0u64;
-        let mut buf = vec![0u8; CHUNK_SIZE];
+        if embedded.indexed {
+            let staged = stage::stage(
+                exe_path,
+                embedded,
+                &install_dir,
+                &stage_dir,
+                Selection::Install,
+                cancel_flag,
+                |bytes, count, path| {
+                    let speed = (bytes as f64 / started.elapsed().as_secs_f64().max(0.05)) as u64;
+                    let ratio = ((bytes + count * FILE_OVERHEAD_BYTES) as f64
+                        / weighted_total as f64)
+                        .min(1.0);
+                    emit_progress(
+                        5.0 + ratio * 83.0,
+                        "正在校验并写入程序文件…",
+                        path,
+                        bytes,
+                        speed,
+                    );
+                },
+            )?;
+            staged_rel_paths = staged.paths;
+            retained = staged.retained;
+            bytes_written = total_bytes;
+        } else {
+            let verified_reader = VerifiedPayloadReader::open(exe_path, embedded)
+                .map_err(|e| format!("无法读取内置安装包数据: {e}"))?;
+            let zstd_decoder = zstd::stream::read::Decoder::new(verified_reader)
+                .map_err(|e| format!("初始化解压器失败: {e}"))?;
+            let mut archive = tar::Archive::new(zstd_decoder);
 
-        for entry_res in archive
-            .entries()
-            .map_err(|e| format!("读取安装包条目失败: {e}"))?
-        {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err("cancelled".to_string());
-            }
-            let mut entry = entry_res.map_err(|e| format!("解析安装包条目失败: {e}"))?;
-            let entry_type = entry.header().entry_type();
-            if entry_type.is_symlink() || entry_type.is_hard_link() {
-                return Err("安装包包含不受支持的链接条目".to_string());
-            }
-            if !entry_type.is_file() {
-                continue;
-            }
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut weighted_written = 0u64;
+            let mut buf = vec![0u8; CHUNK_SIZE];
 
-            let raw_path = entry.path().map_err(|e| format!("读取条目路径失败: {e}"))?;
-            let rel_path = validate_relative_entry_path(&raw_path)?;
-            if protected_path(&rel_path) {
-                return Err(format!("安装包试图覆盖保留文件: {}", rel_path.display()));
-            }
-            let rel_display = rel_path.to_string_lossy().replace('/', "\\");
-
-            let dst_stage = stage_dir.join(&rel_path);
-            if let Some(parent) = dst_stage.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建目录失败 {}: {e}", parent.display()))?;
-            }
-
-            let mut out = File::create(&dst_stage)
-                .map_err(|e| format!("创建文件失败 {}: {e}", dst_stage.display()))?;
-
-            loop {
+            for entry_res in archive
+                .entries()
+                .map_err(|e| format!("读取安装包条目失败: {e}"))?
+            {
                 if cancel_flag.load(Ordering::Relaxed) {
                     return Err("cancelled".to_string());
                 }
-                let n = entry
-                    .read(&mut buf)
-                    .map_err(|e| format!("解压文件 {rel_display} 失败: {e}"))?;
-                if n == 0 {
-                    break;
+                let mut entry = entry_res.map_err(|e| format!("解析安装包条目失败: {e}"))?;
+                let entry_type = entry.header().entry_type();
+                if entry_type.is_symlink() || entry_type.is_hard_link() {
+                    return Err("安装包包含不受支持的链接条目".to_string());
                 }
-                out.write_all(&buf[..n])
-                    .map_err(|e| format!("写入文件 {rel_display} 失败: {e}"))?;
-                bytes_written += n as u64;
-                weighted_written += n as u64;
+                if !entry_type.is_file() {
+                    continue;
+                }
 
-                if last_emit.elapsed() >= Duration::from_millis(60) {
-                    last_emit = Instant::now();
-                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                    let speed = (bytes_written as f64 / elapsed) as u64;
-                    let ratio = (weighted_written as f64 / weighted_total as f64).min(1.0);
-                    let percent = 5.0 + ratio * 83.0;
-                    emit_progress(
-                        percent,
-                        if install_mode == InstallMode::Incremental {
-                            "正在解压增量更新文件…"
-                        } else {
-                            "正在写入程序文件…"
-                        },
-                        &rel_display,
-                        bytes_written,
-                        speed,
-                    );
+                let raw_path = entry.path().map_err(|e| format!("读取条目路径失败: {e}"))?;
+                let rel_path = validate_relative_entry_path(&raw_path)?;
+                if protected_path(&rel_path) {
+                    return Err(format!("安装包试图覆盖保留文件: {}", rel_path.display()));
                 }
+                let rel_display = rel_path.to_string_lossy().replace('/', "\\");
+
+                let dst_stage = stage_dir.join(&rel_path);
+                if let Some(parent) = dst_stage.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("创建目录失败 {}: {e}", parent.display()))?;
+                }
+
+                let mut out = File::create(&dst_stage)
+                    .map_err(|e| format!("创建文件失败 {}: {e}", dst_stage.display()))?;
+
+                loop {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err("cancelled".to_string());
+                    }
+                    let n = entry
+                        .read(&mut buf)
+                        .map_err(|e| format!("解压文件 {rel_display} 失败: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])
+                        .map_err(|e| format!("写入文件 {rel_display} 失败: {e}"))?;
+                    bytes_written += n as u64;
+                    weighted_written += n as u64;
+
+                    if last_emit.elapsed() >= Duration::from_millis(60) {
+                        last_emit = Instant::now();
+                        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                        let speed = (bytes_written as f64 / elapsed) as u64;
+                        let ratio = (weighted_written as f64 / weighted_total as f64).min(1.0);
+                        let percent = 5.0 + ratio * 83.0;
+                        emit_progress(
+                            percent,
+                            if install_mode == InstallMode::Incremental {
+                                "正在解压增量更新文件…"
+                            } else {
+                                "正在写入程序文件…"
+                            },
+                            &rel_display,
+                            bytes_written,
+                            speed,
+                        );
+                    }
+                }
+
+                weighted_written += FILE_OVERHEAD_BYTES;
+                staged_rel_paths.push(rel_path);
             }
 
-            weighted_written += FILE_OVERHEAD_BYTES;
-            staged_rel_paths.push(rel_path);
+            // Verify SHA-256 of the entire compressed payload stream
+            let zstd_decoder = archive.into_inner();
+            let verified_reader = zstd_decoder.finish().into_inner();
+            verified_reader
+                .finish_and_verify(&embedded.manifest.payload_sha256)
+                .map_err(|e| format!("安装包完整性校验失败: {e}"))?;
         }
-
-        // Verify SHA-256 of the entire compressed payload stream
-        let zstd_decoder = archive.into_inner();
-        let verified_reader = zstd_decoder.finish().into_inner();
-        verified_reader
-            .finish_and_verify(&embedded.manifest.payload_sha256)
-            .map_err(|e| format!("安装包完整性校验失败: {e}"))?;
-
-        if install_mode == InstallMode::Full && !stage_dir.join("AUTO-MAS.exe").is_file() {
+        if !upgraded {
+            if let Some(portable) = options.portable {
+                imported_start = Some(staged_rel_paths.len());
+                crate::preflight::import(
+                    portable,
+                    &install_dir,
+                    &stage_dir,
+                    &mut staged_rel_paths,
+                    cancel_flag,
+                )?;
+            }
+        }
+        if install_mode == InstallMode::Full
+            && !stage_dir.join("AUTO-MAS.exe").is_file()
+            && !retained.iter().any(|e| e.path == "AUTO-MAS.exe")
+        {
             return Err("安装包缺少 AUTO-MAS.exe".into());
         }
         let manifest_hash = crate::handoff::check_release(
@@ -378,13 +499,14 @@ where
             target,
             req.operation_id.as_deref(),
             &install_dir,
+            &retained,
         )?;
         // 版本与发行清单在同一次文件事务中提交，允许下一次启动发现清单丢失。
         let version_info = format!(
             "{target}\n{}\n",
             manifest_hash.as_deref().unwrap_or("legacy")
         );
-        fs::write(stage_dir.join(VERSION_FILE), version_info).map_err(|e| e.to_string())?;
+        atomic_record(&stage_dir.join(VERSION_FILE), version_info.as_bytes())?;
         staged_rel_paths.push(PathBuf::from(VERSION_FILE));
 
         let elapsed = started.elapsed().as_secs_f64().max(0.05);
@@ -409,6 +531,7 @@ where
     }
 
     // Phase 3: Atomic staging swap with full backup & rollback on any write error
+    let mut imported_dirs = Vec::new();
     let mut moved_new = Vec::<PathBuf>::new();
     let mut backed_up = Vec::<PathBuf>::new();
     let mut shortcuts = windows_ops::ShortcutChanges::default();
@@ -421,6 +544,7 @@ where
         }
         // 等待期间旧安装可能已改变。首轮校验只用于提前拒绝，不作为覆盖授权。
         verify_version()?;
+        stage::verify_retained(embedded, &install_dir, &retained)?;
         fs::create_dir_all(&backup_dir).map_err(|e| format!("创建回滚备份目录失败: {e}"))?;
 
         for (idx, rel) in staged_rel_paths.iter().enumerate() {
@@ -428,7 +552,21 @@ where
                 return Err("cancelled".into());
             }
             let src = stage_dir.join(rel);
-            let dst = install_dir.join(rel);
+            let dst = stage::plain_target(&install_dir, rel).map_err(|e| e.to_string())?;
+            if dst.is_dir() {
+                return Err(format!("目标文件与已有目录冲突: {}", rel.display()));
+            }
+            if imported_start.is_some_and(|i| idx >= i) && rel != Path::new(VERSION_FILE) {
+                // 导入清单中父目录在前。只创建此前不存在的目录，回滚时只移除仍为空的目录。
+                if src.is_dir() {
+                    fs::create_dir(&dst).map_err(|e| format!("创建导入目录失败: {e}"))?;
+                    imported_dirs.push(dst);
+                    continue;
+                }
+                if dst.try_exists().map_err(|e| e.to_string())? {
+                    return Err("导入过程中目标已出现用户数据，已停止覆盖".into());
+                }
+            }
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("创建目标目录失败 {}: {e}", parent.display()))?;
@@ -468,7 +606,7 @@ where
                 if protected_path(&rel) {
                     continue;
                 }
-                let target = install_dir.join(&rel);
+                let target = stage::plain_target(&install_dir, &rel).map_err(|e| e.to_string())?;
                 if target.is_file() {
                     let bak = backup_dir.join(&rel);
                     if bak.exists() || moved_new.iter().any(|placed| placed == &rel) {
@@ -527,6 +665,13 @@ where
                 }
             }
         }
+        for dir in imported_dirs.iter().rev() {
+            if let Err(e) = fs::remove_dir(dir) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    errors.push(format!("无法移除导入目录 {}：{e}", dir.display()));
+                }
+            }
+        }
         for rel in backed_up.iter().rev() {
             let bak = backup_dir.join(rel);
             let dst = install_dir.join(rel);
@@ -551,6 +696,11 @@ where
     }
     let _ = fs::remove_dir_all(&backup_dir);
     remove_install_marker(&install_dir)?;
+    crate::preflight::log("installed", 0);
+    if !upgraded && embedded.indexed && stage::bootstrap(exe_path, embedded, &install_dir).is_err()
+    {
+        crate::preflight::log("bootstrap_cache_skipped", 1);
+    }
 
     emit_progress(100.0, "安装完成", "AUTO-MAS.exe", total_bytes, 0);
 
@@ -562,7 +712,6 @@ where
             .to_string(),
         shortcut_paths: shortcuts
             .paths()
-            .into_iter()
             .map(|p| p.to_string_lossy().to_string())
             .collect(),
         upgraded,
@@ -582,12 +731,26 @@ where
     Ok(result)
 }
 
-fn lock_install_directory(dir: &Path) -> Result<File, String> {
+pub(crate) fn lock_install_directory(dir: &Path) -> Result<File, String> {
     // 同一目录跨会话互斥。锁随句柄释放，崩溃后无需删除锁文件。
     lock_install_directory_for_cleanup(dir, false)
 }
 
 fn lock_install_directory_for_cleanup(dir: &Path, retire: bool) -> Result<File, String> {
+    acquire_install_lock(dir, retire, None)
+}
+
+/// 旧客户端在启动安装器后仍需短暂持有 Runtime 租约来记录安装器身份。
+/// 只允许已指定交接操作的安装等待这个窗口，手工安装和卸载仍立即拒绝竞争。
+pub(crate) fn wait_for_handoff_lock(dir: &Path, cancel: &AtomicBool) -> Result<File, String> {
+    acquire_install_lock(dir, false, Some(cancel))
+}
+
+fn acquire_install_lock(
+    dir: &Path,
+    retire: bool,
+    wait: Option<&AtomicBool>,
+) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
@@ -619,9 +782,21 @@ fn lock_install_directory_for_cleanup(dir: &Path, retire: bool) -> Result<File, 
             return Err("拒绝使用目录或重解析点作为安装目录锁".into());
         }
     }
-    lock.try_lock()
-        .map_err(|err| format!("安装目录正在使用中: {err}"))?;
-    Ok(lock)
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if wait.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return Err("cancelled".into());
+        }
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock)
+                if wait.is_some() && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(75))
+            }
+            Err(err) => return Err(format!("安装目录正在使用中: {err}")),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -656,8 +831,14 @@ fn restore_install_marker(
 }
 
 fn atomic_write_install_marker(install_dir: &Path, contents: &[u8]) -> Result<(), String> {
-    let marker = install_dir.join(INSTALLING_MARKER);
-    let temporary = install_dir.join(format!("{INSTALLING_MARKER}.tmp"));
+    atomic_record(&install_dir.join(INSTALLING_MARKER), contents)
+}
+
+pub(crate) fn atomic_record(marker: &Path, contents: &[u8]) -> Result<(), String> {
+    let temporary = marker.with_file_name(format!(
+        "{}.tmp",
+        marker.file_name().unwrap().to_string_lossy()
+    ));
     match fs::remove_file(&temporary) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -672,7 +853,7 @@ fn atomic_write_install_marker(install_dir: &Path, contents: &[u8]) -> Result<()
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
-        replace_file_atomically(&temporary, &marker)
+        replace_file_atomically(&temporary, marker)
     })();
     if let Err(err) = write_result {
         let _ = fs::remove_file(&temporary);
@@ -796,7 +977,7 @@ fn verify_installed_target(
             "operationId": operation, "stage": "version_check", "success": false,
             "targetVersion": target, "installedVersion": current.ok().flatten(), "reason": reason
         });
-        fs::write(result_path, record.to_string())
+        atomic_record(&result_path, record.to_string().as_bytes())
             .map_err(|e| format!("{reason}；无法保存版本核验结果：{e}"))?;
     }
     result
@@ -1134,8 +1315,7 @@ pub(crate) fn protected_path(rel: &Path) -> bool {
         if first.starts_with(".auto-mas-") || first.starts_with(".mas-install-") {
             return true;
         }
-        if first == "runtime" && matches!(parts.next().as_deref(), Some("candidates" | "previous"))
-        {
+        if matches!(first.as_str(), "runtime" | "venv" | ".venv" | "updater") {
             return true;
         }
     }
@@ -1331,6 +1511,34 @@ mod tests {
     }
 
     #[test]
+    fn handoff_waits_for_shared_lease_without_blocking_manual_install_or_cancellation() {
+        let dir = make_temp_dir("shared-lease");
+        let lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join(INSTALL_DIR_LOCK))
+            .unwrap();
+        lease.try_lock_shared().unwrap();
+        assert!(lock_install_directory(&dir).is_err());
+        assert_eq!(
+            wait_for_handoff_lock(&dir, &AtomicBool::new(true)).unwrap_err(),
+            "cancelled"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(lease);
+        });
+        let exclusive = wait_for_handoff_lock(&dir, &AtomicBool::new(false)).unwrap();
+        release.join().unwrap();
+        assert!(!dir.join(INSTALLING_MARKER).exists());
+        assert!(lock_install_directory(&dir).is_err());
+        drop(exclusive);
+        drop(lock_install_directory(&dir).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn uninstall_refuses_while_another_setup_owns_the_directory_lock() {
         let root = make_temp_dir("uninstall-install-lock");
         let launcher = root.join("AUTO-MAS.exe");
@@ -1495,6 +1703,7 @@ mod tests {
             &req,
             &cancel,
             |_| {},
+            &InstallOptions::default(),
             |_, _, _, _| {
                 assert_eq!(fs::read(target.join("AUTO-MAS.exe")).unwrap(), b"v2-exe");
                 assert!(!target.join("unins000.exe").exists());
@@ -1530,6 +1739,7 @@ mod tests {
             &req,
             &cancel,
             |_| {},
+            &InstallOptions::default(),
             |_, _, _, _| {
                 fs::create_dir(target.join("obsolete.dll")).unwrap();
                 Err("simulated registry failure".into())
