@@ -260,7 +260,16 @@ where
 
     require_plain_uninstall_root(&install_dir, false)?;
     let _install_lock = if options.ota.is_none() {
-        Some(lock_install_directory(&install_dir)?)
+        let handoff = req.wait_for_exit
+            && req
+                .operation_id
+                .as_deref()
+                .is_some_and(crate::handoff::valid_id);
+        Some(if handoff {
+            wait_for_handoff_lock(&install_dir, cancel_flag)?
+        } else {
+            lock_install_directory(&install_dir)?
+        })
     } else {
         None
     };
@@ -728,6 +737,20 @@ pub(crate) fn lock_install_directory(dir: &Path) -> Result<File, String> {
 }
 
 fn lock_install_directory_for_cleanup(dir: &Path, retire: bool) -> Result<File, String> {
+    acquire_install_lock(dir, retire, None)
+}
+
+/// 旧客户端在启动安装器后仍需短暂持有 Runtime 租约来记录安装器身份。
+/// 只允许已指定交接操作的安装等待这个窗口，手工安装和卸载仍立即拒绝竞争。
+pub(crate) fn wait_for_handoff_lock(dir: &Path, cancel: &AtomicBool) -> Result<File, String> {
+    acquire_install_lock(dir, false, Some(cancel))
+}
+
+fn acquire_install_lock(
+    dir: &Path,
+    retire: bool,
+    wait: Option<&AtomicBool>,
+) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
@@ -759,9 +782,21 @@ fn lock_install_directory_for_cleanup(dir: &Path, retire: bool) -> Result<File, 
             return Err("拒绝使用目录或重解析点作为安装目录锁".into());
         }
     }
-    lock.try_lock()
-        .map_err(|err| format!("安装目录正在使用中: {err}"))?;
-    Ok(lock)
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if wait.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return Err("cancelled".into());
+        }
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock)
+                if wait.is_some() && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(75))
+            }
+            Err(err) => return Err(format!("安装目录正在使用中: {err}")),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1473,6 +1508,34 @@ mod tests {
         assert_eq!(fs::read(&marker).unwrap(), b"previous install");
         assert!(launcher.is_file());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn handoff_waits_for_shared_lease_without_blocking_manual_install_or_cancellation() {
+        let dir = make_temp_dir("shared-lease");
+        let lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join(INSTALL_DIR_LOCK))
+            .unwrap();
+        lease.try_lock_shared().unwrap();
+        assert!(lock_install_directory(&dir).is_err());
+        assert_eq!(
+            wait_for_handoff_lock(&dir, &AtomicBool::new(true)).unwrap_err(),
+            "cancelled"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(lease);
+        });
+        let exclusive = wait_for_handoff_lock(&dir, &AtomicBool::new(false)).unwrap();
+        release.join().unwrap();
+        assert!(!dir.join(INSTALLING_MARKER).exists());
+        assert!(lock_install_directory(&dir).is_err());
+        drop(exclusive);
+        drop(lock_install_directory(&dir).unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
